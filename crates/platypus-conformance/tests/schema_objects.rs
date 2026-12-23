@@ -401,6 +401,123 @@ async fn postgres_view_column_type_change_round_trips() {
     }
 }
 
+/// A column dropped on one side and added on the other with the same shape and position is
+/// renamed, not dropped: the rows of the target keep their values, and the second comparison is
+/// clean. An index on the column follows it.
+#[tokio::test]
+async fn postgres_a_renamed_column_keeps_its_data() {
+    let _serial = SERIAL.lock().await;
+    let Some(conn) = connect(
+        "PLATYPUS_TEST_PG_URL",
+        "postgres://platypus:platypus@localhost:55432/platypus?sslmode=disable",
+    )
+    .await
+    else {
+        return;
+    };
+    let conn = &*conn;
+    let d = Dialect::Postgres;
+    seed(
+        conn,
+        d,
+        SRC,
+        &[
+            "CREATE TABLE S.orders (id int PRIMARY KEY, amount numeric(10,2) NOT NULL DEFAULT 0, note text)",
+            "CREATE INDEX orders_amount ON S.orders (amount)",
+        ],
+    )
+    .await;
+    seed(
+        conn,
+        d,
+        DST,
+        &[
+            "CREATE TABLE S.orders (id int PRIMARY KEY, qty numeric(10,2) NOT NULL DEFAULT 0, note text)",
+            "CREATE INDEX orders_amount ON S.orders (qty)",
+            "INSERT INTO S.orders VALUES (1, 12.50, 'a'), (2, 7, 'b')",
+        ],
+    )
+    .await;
+    let p = Pair {
+        name: "postgres",
+        dialect: d,
+        source: conn,
+        target: conn,
+        source_schema: SRC,
+        target_schema: DST,
+    };
+    let found = compare_changes(conn, conn, d, SRC, DST).await.unwrap();
+    let orders = found
+        .changes
+        .iter()
+        .find(|c| c.id == "table:orders")
+        .unwrap();
+    assert!(
+        orders
+            .warnings
+            .iter()
+            .any(|w| w.contains("detected as a rename of qty")),
+        "{orders:#?}"
+    );
+    assert!(
+        orders
+            .statements
+            .iter()
+            .any(|s| s.contains("RENAME COLUMN")),
+        "{orders:#?}"
+    );
+    let text = round_trip(&p, &[("table:orders", Changed)]).await;
+    assert!(!text.contains("DROP COLUMN"), "{text}");
+    assert_eq!(
+        value(
+            conn,
+            &format!("SELECT string_agg(amount::text, ',' ORDER BY id) FROM {DST}.orders")
+        )
+        .await,
+        "12.50,7.00"
+    );
+    for name in [SRC, DST] {
+        run(conn, &format!("DROP SCHEMA {name} CASCADE"))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sqlite_a_renamed_column_keeps_its_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = sqlite_file(
+        dir.path(),
+        "source.db",
+        &["CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL DEFAULT 0, note TEXT)"],
+    )
+    .await;
+    let target = sqlite_file(
+        dir.path(),
+        "target.db",
+        &[
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL DEFAULT 0, note TEXT)",
+            "INSERT INTO orders VALUES (1, 5, 'a'), (2, 9, 'b')",
+        ],
+    )
+    .await;
+    let p = Pair {
+        name: "sqlite",
+        dialect: Dialect::Sqlite,
+        source: &*source,
+        target: &*target,
+        source_schema: "main",
+        target_schema: "main",
+    };
+    let text = round_trip(&p, &[("table:orders", Changed)]).await;
+    assert!(text.contains("RENAME COLUMN"), "{text}");
+    assert!(!text.contains("DROP COLUMN"), "{text}");
+    assert_eq!(
+        value(&*target, "SELECT group_concat(amount, ',') FROM orders").await,
+        "5,9"
+    );
+}
+
 const PG_REPLACE_SOURCE: &[&str] = &[
     "CREATE TABLE S.t (id int PRIMARY KEY, a text, \"Total\" int)",
     "CREATE VIEW S.loses AS SELECT id FROM S.t",
@@ -479,6 +596,7 @@ async fn postgres_replacements_that_need_a_drop_round_trip() {
 const MYSQL_SOURCE: &[&str] = &[
     "CREATE TABLE S.t (id INT PRIMARY KEY AUTO_INCREMENT, a VARCHAR(20))",
     "CREATE TABLE S.log (msg VARCHAR(20))",
+    "CREATE TABLE S.orders (id INT PRIMARY KEY, amount INT NOT NULL DEFAULT 0, note VARCHAR(20))",
     "CREATE VIEW S.v AS SELECT id, a FROM S.t",
     "CREATE VIEW S.v2 AS SELECT id FROM S.v",
     "CREATE FUNCTION S.add(a INT, b INT) RETURNS INT DETERMINISTIC RETURN a + b",
@@ -490,6 +608,8 @@ const MYSQL_SOURCE: &[&str] = &[
 const MYSQL_TARGET: &[&str] = &[
     "CREATE TABLE S.t (id INT PRIMARY KEY AUTO_INCREMENT, a VARCHAR(20))",
     "CREATE TABLE S.extra (id INT)",
+    "CREATE TABLE S.orders (id INT PRIMARY KEY, qty INT NOT NULL DEFAULT 0, note VARCHAR(20))",
+    "INSERT INTO S.orders VALUES (1, 5, 'a'), (2, 9, 'b')",
     "CREATE VIEW S.v AS SELECT id FROM S.t",
     "CREATE VIEW S.old AS SELECT 1 AS x",
     "CREATE FUNCTION S.add(a INT, b INT) RETURNS INT DETERMINISTIC RETURN a + b + 1",
@@ -535,6 +655,7 @@ async fn mysql_objects_round_trip() {
             &[
                 ("table:extra", Gone),
                 ("table:log", New),
+                ("table:orders", Changed),
                 ("view:old", Gone),
                 ("view:v", Changed),
                 ("view:v2", New),
@@ -547,6 +668,13 @@ async fn mysql_objects_round_trip() {
             ],
         )
         .await;
+        // The renamed column kept its rows.
+        let amounts = value(
+            conn,
+            &format!("SELECT GROUP_CONCAT(amount ORDER BY id) FROM {DST}.orders"),
+        )
+        .await;
+        assert_eq!(amounts, "5,9");
         for name in [SRC, DST] {
             run(conn, &format!("DROP DATABASE {name}")).await.unwrap();
         }

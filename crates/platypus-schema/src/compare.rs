@@ -25,20 +25,46 @@ pub fn compare(
     wanted: &[TableDesign],
     current: &[TableDesign],
 ) -> Result<Script, String> {
+    script_between(dialect, schema, wanted_schema, wanted, current, true)
+}
+
+/// [`compare`], with the columns that look renamed (see [`likely_renames`]) turned into
+/// renames when `detect_renames` is set.
+fn script_between(
+    dialect: Dialect,
+    schema: &str,
+    wanted_schema: &str,
+    wanted: &[TableDesign],
+    current: &[TableDesign],
+    detect_renames: bool,
+) -> Result<Script, String> {
     // The history tables of system-versioned tables come and go with them.
     let (wanted, current) = (&*without_history(wanted), &*without_history(current));
     let in_place = keys_in_place(dialect);
     let mut keys = Keys::default();
     let mut altered = Script::default();
     let mut sequences = Vec::new();
+    let mut renamed_warnings = Vec::new();
     for old in current {
         if let Some(w) = find(wanted, &old.name) {
+            let renames = if detect_renames {
+                likely_renames(w, old)
+            } else {
+                Vec::new()
+            };
+            renamed_warnings.extend(renames.iter().map(|r| {
+                format!(
+                    "Column {} of {} is detected as a rename of {}: check it, or the data of the \
+                     column is kept under the new name.",
+                    r.to, w.name, r.from
+                )
+            }));
             let design = matched(
                 dialect,
                 w,
                 Some(old),
                 (schema, wanted_schema),
-                &mut sequences,
+                (&mut sequences, &renames),
             );
             add(
                 &mut altered,
@@ -80,6 +106,7 @@ pub fn compare(
     out.statements.extend(later);
     out.statements.append(&mut keys.added);
     add(&mut out, dropped);
+    out.warnings.extend(renamed_warnings);
     warn_one_by_one(dialect, &mut out);
     Ok(out)
 }
@@ -112,7 +139,7 @@ pub fn edited_script(
             !(here && dropped.contains(&f.ref_table))
         });
     }
-    compare(dialect, schema, schema, &wanted, current)
+    script_between(dialect, schema, schema, &wanted, current, false)
 }
 
 /// Whether `dialect` adds and drops foreign keys with `ALTER TABLE`: SQLite and DuckDB
@@ -214,7 +241,7 @@ fn create_new(
             ));
             continue;
         }
-        let mut t = matched(dialect, w, None, (schema, wanted_schema), sequences);
+        let mut t = matched(dialect, w, None, (schema, wanted_schema), (sequences, &[]));
         if in_place {
             let (now, after): (Vec<_>, Vec<_>) = std::mem::take(&mut t.foreign_keys)
                 .into_iter()
@@ -308,7 +335,7 @@ fn matched(
     wanted: &TableDesign,
     old: Option<&TableDesign>,
     (schema, wanted_schema): (&str, &str),
-    sequences: &mut Vec<String>,
+    (sequences, renames): (&mut Vec<String>, &[Rename]),
 ) -> TableDesign {
     let system = |name: &str| system_named(dialect, name);
     let mut t = wanted.clone();
@@ -318,6 +345,10 @@ fn matched(
         let before = old.and_then(|o| {
             by_original(&o.columns, c.original.as_deref(), |p| &p.name)
                 .or_else(|| o.columns.iter().find(|o| o.name == c.name))
+                .or_else(|| {
+                    let from = &renames.iter().find(|r| r.to == c.name)?.from;
+                    o.columns.iter().find(|o| &o.name == from)
+                })
         });
         c.original = before.and_then(|o| o.original.clone());
         if dialect == Dialect::Postgres {
@@ -486,6 +517,61 @@ fn missing_types(
         }
     }
     out
+}
+
+/// A column of a table that looks renamed on the wanted side.
+struct Rename {
+    from: String,
+    to: String,
+}
+
+/// The column of `old` dropped and the column of `wanted` added that are one column renamed:
+/// the same type, nullability, default, key, extras and collation at the same position, and no
+/// other dropped column that could be it nor other added column it could be. A doubt leaves
+/// the column dropped and added, which is always right.
+fn likely_renames(wanted: &TableDesign, old: &TableDesign) -> Vec<Rename> {
+    let new_columns: Vec<(usize, &ColumnDesign)> = wanted
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !old.columns.iter().any(|o| o.name == c.name))
+        .collect();
+    let gone: Vec<(usize, &ColumnDesign)> = old
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| !wanted.columns.iter().any(|c| c.name == o.name))
+        .collect();
+    let same = |a: &ColumnDesign, b: &ColumnDesign| {
+        let text = |t: &Option<String>| {
+            t.as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_lowercase)
+        };
+        a.data_type.trim().eq_ignore_ascii_case(b.data_type.trim())
+            && a.nullable == b.nullable
+            && a.primary_key == b.primary_key
+            && text(&a.default) == text(&b.default)
+            && text(&a.extra) == text(&b.extra)
+            && text(&a.generated) == text(&b.generated)
+            && text(&a.collation) == text(&b.collation)
+    };
+    new_columns
+        .iter()
+        .filter_map(|&(i, n)| {
+            let candidates: Vec<&(usize, &ColumnDesign)> =
+                gone.iter().filter(|(_, o)| same(o, n)).collect();
+            let [(j, o)] = candidates.as_slice() else {
+                return None;
+            };
+            let rivals = new_columns.iter().filter(|(_, c)| same(o, c)).count();
+            (i == *j && rivals == 1).then(|| Rename {
+                from: o.name.clone(),
+                to: n.name.clone(),
+            })
+        })
+        .collect()
 }
 
 /// The part of `parts` named `original`, if any.
@@ -1408,6 +1494,119 @@ mod tests {
             ]
         );
         assert_eq!(dropped.warnings.len(), 2, "{dropped:?}");
+    }
+
+    fn qty_table(name: &str, qty_type: &str) -> TableDesign {
+        table(
+            "orders",
+            vec![
+                column("id", "integer"),
+                column(name, qty_type),
+                column("note", "text"),
+            ],
+            &[],
+            "s",
+        )
+    }
+
+    #[test]
+    fn a_column_dropped_and_added_with_the_same_shape_in_place_is_a_rename() {
+        let old = [qty_table("qty", "integer")];
+        let new = [qty_table("amount", "integer")];
+        for (dialect, expected) in [
+            (
+                Dialect::Postgres,
+                "ALTER TABLE d.orders RENAME COLUMN qty TO amount",
+            ),
+            (
+                Dialect::MySql,
+                "ALTER TABLE d.orders CHANGE COLUMN qty amount integer",
+            ),
+            (
+                Dialect::SqlServer,
+                "EXEC sp_rename N'd.orders.qty', N'amount', 'COLUMN'",
+            ),
+            (
+                Dialect::Oracle,
+                "ALTER TABLE d.orders RENAME COLUMN qty TO amount",
+            ),
+            (
+                Dialect::Sqlite,
+                "ALTER TABLE d.orders RENAME COLUMN qty TO amount",
+            ),
+            (
+                Dialect::DuckDb,
+                "ALTER TABLE d.orders RENAME COLUMN qty TO amount",
+            ),
+        ] {
+            let s = compare(dialect, "d", "s", &new, &old).unwrap();
+            assert_eq!(s.statements.len(), 1, "{dialect:?}: {s:?}");
+            assert!(
+                s.statements[0]
+                    .replace(['"', '`', '[', ']'], "")
+                    .starts_with(expected),
+                "{dialect:?}: {s:?}"
+            );
+            assert_eq!(s.warnings.len(), 1, "{dialect:?}: {s:?}");
+            assert!(
+                s.warnings[0].contains("detected as a rename of qty: check it"),
+                "{dialect:?}: {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rename_that_also_changes_the_type_or_the_position_stays_drop_and_add() {
+        let old = [qty_table("qty", "integer")];
+        // Another type.
+        let s = compare(
+            Dialect::Postgres,
+            "d",
+            "s",
+            &[qty_table("amount", "bigint")],
+            &old,
+        )
+        .unwrap();
+        assert!(s.statements.iter().all(|s| !s.contains("RENAME")), "{s:?}");
+        assert!(s.warnings.iter().all(|w| !w.contains("rename")), "{s:?}");
+        // Another position: the new column goes last.
+        let moved = [table(
+            "orders",
+            vec![
+                column("id", "integer"),
+                column("note", "text"),
+                column("amount", "integer"),
+            ],
+            &[],
+            "s",
+        )];
+        let s = compare(Dialect::Postgres, "d", "s", &moved, &old).unwrap();
+        assert!(s.statements.iter().all(|s| !s.contains("RENAME")), "{s:?}");
+        assert_eq!(s.statements.len(), 2, "{s:?}");
+    }
+
+    #[test]
+    fn two_columns_that_could_each_be_the_rename_are_left_dropped_and_added() {
+        let two = |a: &str, b: &str| {
+            [table(
+                "t",
+                vec![
+                    column("id", "integer"),
+                    column(a, "integer"),
+                    column(b, "integer"),
+                ],
+                &[],
+                "s",
+            )]
+        };
+        let s = compare(Dialect::Postgres, "d", "s", &two("c", "d2"), &two("a", "b")).unwrap();
+        assert!(s.statements.iter().all(|s| !s.contains("RENAME")), "{s:?}");
+        assert_eq!(s.statements.len(), 4, "{s:?}");
+        // The diagram's edits are never guessed at either.
+        let old = [qty_table("qty", "integer")];
+        let new = [qty_table("amount", "integer")];
+        let s = edited_script(Dialect::Postgres, "d", &old, &new, &[]).unwrap();
+        assert!(s.warnings.iter().all(|w| !w.contains("rename")), "{s:?}");
     }
 
     #[test]
