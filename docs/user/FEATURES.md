@@ -450,17 +450,33 @@ created again with its rows copied.
   column they reference. The `CREATE INDEX` or `DROP INDEX` that fixes a finding opens in the
   SQL editor, to review and run there.
 - **Compare with…**: pick another schema of the same kind of database, on this connection or
-  another one: the script that makes it like this one (tables created, altered and dropped,
-  in an order the foreign keys allow) opens in the SQL editor of that connection. Tables and
-  their parts are matched by name, so a renamed column is a dropped column and a new one.
-  *Output* can also save the script as a Flyway migration (`V<timestamp>__<description>.sql`)
-  or a Liquibase changelog in formatted SQL, one changeset per statement.
+  another one. The result is a checklist of differences grouped by kind: tables, views,
+  materialized views, sequences, functions, procedures and triggers, each marked new, changed or
+  only in the target. Select one to see its definition on both sides, line by line; tick what to
+  synchronize and the script below follows (new and changed are ticked at first, objects only in
+  the target are not). Objects are matched by name and definitions are compared without regard to
+  spacing, comments or the case of keywords, so a view the database reformatted is not a change;
+  a renamed column is a dropped column and a new one. Statements are ordered by what depends on
+  what (sequences, tables, views and routines, triggers; drops in reverse). A changed sequence is
+  altered, never dropped, so it keeps its value. *Open in editor* puts the script in the SQL editor
+  of the target, *Output* saves it as a Flyway migration (`V<timestamp>__<description>.sql`) or a
+  Liquibase changelog in formatted SQL, and *Apply to target…* runs it from the dialog, one
+  statement at a time, stopping at the first error and naming it. Applying asks you to type the
+  target schema's name when the script drops something or the connection is marked production,
+  and is not offered on read-only connections.
 - **Compare data with…**: right-click a table and pick a table of another database of the
-  same kind (or of this one): rows are matched by primary key, optionally filtered with a
-  `WHERE` condition, and counted as same, only in the source, changed or only in the target,
-  with the first 200 differences shown cell by cell. *Open script* gives the `INSERT`,
-  `UPDATE` (changed columns only) and, if asked, `DELETE` statements that make the target
-  like the source. Up to 500,000 rows per table.
+  same kind (or of this one): rows are matched by primary key, or by columns you choose, optionally
+  filtered with a `WHERE` condition, and counted as same, only in the source, changed or only in the
+  target, with the first 200 differences shown cell by cell. Columns with other names on the target
+  can be mapped, and columns left out of the comparison. *Open script* gives the `INSERT`, `UPDATE`
+  (changed columns only) and, if asked, `DELETE` statements that make the target like the source;
+  *Apply to target…* runs them in one transaction that is rolled back if any statement fails (typing
+  `DELETE` to confirm when rows are deleted). Up to 500,000 rows per table.
+- **Sync data with…** (schema menu): compares the data of every table of a schema with the tables of
+  the same name in another schema, with a summary per table (same, only in the source, changed, only
+  in the target; tables over the limit, without a key, or on one side only are skipped and say why).
+  Tick the tables to synchronize and apply: rows are deleted children first and inserted parents
+  first, in one transaction, and each table shows its result.
 - **Schema history**: snapshots of a schema's tables, taken by hand or by a scheduled task
   (only when something changed); tick two, or one and *Now*, to see what changed by table
   and open the script between them.

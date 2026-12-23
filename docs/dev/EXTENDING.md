@@ -40,6 +40,10 @@ writes them per dialect.
 encoding, size and the like; as for users, the statements that create, alter and drop a
 database are not driver methods: `platypus_sql::databases` writes them per dialect and says
 what each dialect takes (`attributes`).
+Schema compare reads objects through `objects` and `object_ddl`/`objects_ddl`; a driver whose
+`object_ddl` returns the definition of views, routines, triggers and sequences gets them compared by
+`platypus_schema::object_compare` with no further code (definitions are normalised with the
+`platypus-sql` lexer, statements per dialect are in `object_compare/statements.rs`).
 `object_properties`
 and `catalog_foreign_keys` are optional too, but need no flag: their default is an empty
 list. `object_comment` has a default too: it takes the comment from the object list, and a
