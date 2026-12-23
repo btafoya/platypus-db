@@ -26,6 +26,8 @@ pub struct Attributes {
     pub rename: bool,
     /// Dropping can end the sessions connected to the database first.
     pub force_drop: bool,
+    /// A database can be created as a copy of another (`CREATE DATABASE .. TEMPLATE`).
+    pub copy: bool,
 }
 
 /// The attributes `dialect` can set, none for a database without databases to manage.
@@ -41,6 +43,7 @@ pub fn attributes(dialect: Dialect) -> Attributes {
             comment: true,
             rename: true,
             force_drop: true,
+            copy: true,
         },
         Dialect::MySql => Attributes {
             encoding: true,
@@ -378,6 +381,35 @@ mod tests {
         let mut s = spec("a");
         s.encoding = Some("LATIN1".into());
         assert!(run(Dialect::Postgres, &DatabaseChange::Alter { spec: s }).is_err());
+    }
+
+    #[test]
+    fn only_postgres_copies_a_database() {
+        assert!(attributes(Dialect::Postgres).copy);
+        for d in [
+            Dialect::MySql,
+            Dialect::SqlServer,
+            Dialect::ClickHouse,
+            Dialect::Sqlite,
+        ] {
+            assert!(!attributes(d).copy, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn postgres_copy_uses_a_template() {
+        let mut s = spec("shop_copy");
+        s.template = Some("sh\"op".into());
+        let out = run(
+            Dialect::Postgres,
+            &DatabaseChange::Create { spec: s.clone() },
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            vec!["CREATE DATABASE \"shop_copy\" TEMPLATE \"sh\"\"op\"".to_owned()]
+        );
+        assert!(run(Dialect::MySql, &DatabaseChange::Create { spec: s }).is_err());
     }
 
     #[test]

@@ -801,6 +801,8 @@ export interface DatabaseOptions {
   comment: boolean;
   rename: boolean;
   force_drop: boolean;
+  /** A database can be created as a copy of another. */
+  copy: boolean;
 }
 
 /** What the form of a database offers: its attributes, and the privileges on each kind of

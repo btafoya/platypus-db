@@ -1,9 +1,10 @@
 // Databases view of the admin tab against the dev PostgreSQL: lists the databases with the
 // current one marked and the server's own dimmed, creates a database (the preview, what the
-// server refuses), changes its comment and limit and renames it (the encoding is refused with
+// server refuses), copies it (the copy has the rows; a database in use is refused with a hint), changes its comment and limit and renames it (the encoding is refused with
 // the server's reason), drops it only after its name is typed exactly, and offers nothing to
 // change on a read-only connection.
 import { DBS, assert, needs, sh } from "../grid-helpers.mjs";
+import { spawn } from "../proc.mjs";
 import { adminTab, openAdmin, showSection } from "../admin.mjs";
 import {
   canRun,
@@ -24,10 +25,12 @@ const RO_NAME = "QA V PostgreSQL read-only";
 const NEW = "e2e_dbm_new";
 const RENAMED = "e2e_dbm_renamed";
 const ROLE = "e2e_dbm_role";
+const COPY = `${NEW}_copy`;
+const COPY2 = "e2e_dbm_copy2";
 
 export const skip = needs(DB);
 
-const cleanup = () => sh(DB, `DROP DATABASE IF EXISTS ${NEW} WITH (FORCE); DROP DATABASE IF EXISTS ${RENAMED} WITH (FORCE); DROP ROLE IF EXISTS ${ROLE};`);
+const cleanup = () => sh(DB, `DROP DATABASE IF EXISTS ${NEW} WITH (FORCE); DROP DATABASE IF EXISTS ${RENAMED} WITH (FORCE); DROP DATABASE IF EXISTS ${COPY} WITH (FORCE); DROP DATABASE IF EXISTS ${COPY2} WITH (FORCE); DROP ROLE IF EXISTS ${ROLE};`);
 
 export function setup({ dir }) {
   usersConnections(dir, [[NAME, DB], [RO_NAME, DB, "read_only = true\n"]], DBS);
@@ -162,6 +165,72 @@ async function permissions(page) {
   await cancelDialog(page);
 }
 
+/** Holds a session open in `NEW` (the template of a copy) until the returned function runs. */
+async function holdSession() {
+  const child = spawn("docker", DBS[DB].shell, { stdio: ["pipe", "ignore", "ignore"] });
+  child.stdin.write(`\\c ${NEW}\nSELECT pg_sleep(120);\n`);
+  const deadline = Date.now() + 15_000;
+  while (sh(DB, `SELECT count(*) FROM pg_stat_activity WHERE datname = '${NEW}'`) === "0") {
+    if (Date.now() > deadline) throw new Error("the held session never connected");
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return () => child.kill();
+}
+
+/** Copy: the form starts from the database (the name suggested, the template fixed), a name
+ *  that exists is refused by the server, a template in use is refused with a hint, and the
+ *  copy has the rows of the source. */
+async function copy(page) {
+  sh(DB, `\\c ${NEW}\nCREATE TABLE kept (id int); INSERT INTO kept VALUES (1), (2), (3);`);
+  await select(page, NEW);
+  assert.equal(await page.eval(`${button("copy")}.disabled`), false);
+  await openDialog(page, button("copy"));
+  assert.equal(await page.eval(inDialog('[data-field="name"]') + ".value"), COPY);
+  assert.equal(await page.eval(inDialog('[data-field="template"]') + ".value"), NEW);
+  assert.equal(await page.eval(inDialog('[data-field="template"]') + ".disabled"), true);
+  assert.ok((await waitPreview(page, "TEMPLATE")).includes(`CREATE DATABASE ${COPY} TEMPLATE ${NEW}`));
+
+  // An empty name cannot run; a name that exists is refused by the server.
+  await setField(page, "name", "");
+  await waitPreview(page, "Type a name.");
+  assert.equal(await canRun(page), false);
+  await setField(page, "name", "postgres");
+  await waitPreview(page, "CREATE DATABASE postgres TEMPLATE");
+  await page.eval(`${inDialog('button[data-action="run"]')}.click()`);
+  await page.waitFor(`${inDialog('[data-field="run-error"]')} !== null`, 15_000);
+  assert.match(await errorText(page), /already exists/);
+  assert.equal(await page.eval(`${inDialog('[data-field="run-hint"]')}`), null, "no hint for another refusal");
+
+  // A session in the template: the server refuses and the dialog says what to do.
+  const release = await holdSession();
+  try {
+    await setField(page, "name", COPY);
+    await waitPreview(page, `CREATE DATABASE ${COPY}`);
+    await page.eval(`${inDialog('button[data-action="run"]')}.click()`);
+    await page.waitFor(`${inDialog('[data-field="run-hint"]')} !== null`, 15_000);
+    assert.match(await errorText(page), /being accessed by other users/);
+    assert.equal(sh(DB, `SELECT count(*) FROM pg_database WHERE datname = '${COPY}'`), "0");
+  } finally {
+    release();
+  }
+  await cancelDialog(page);
+  sh(DB, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${NEW}'`);
+
+  // Free again: the copy is made and has the rows.
+  await openDialog(page, button("copy"));
+  await setField(page, "name", COPY2);
+  await waitPreview(page, `CREATE DATABASE ${COPY2}`);
+  await runDialog(page);
+  await page.waitFor(`${row(COPY2)} !== null`, 15_000);
+  assert.equal(sh(DB, `\\c ${COPY2}\nSELECT count(*) FROM kept;`).split("\n").pop(), "3");
+
+  // The suggested name is still the first free one.
+  await select(page, NEW);
+  await openDialog(page, button("copy"));
+  assert.equal(await page.eval(inDialog('[data-field="name"]') + ".value"), COPY);
+  await cancelDialog(page);
+}
+
 /** Edit: the form starts from the database, nothing to change cannot run, the encoding is
  *  refused with the server's reason, then comment, limit and a rename go through. */
 async function edit(page) {
@@ -224,6 +293,7 @@ export default async function (page) {
     await checkList(page);
     await create(page);
     await permissions(page);
+    await copy(page);
     await edit(page);
     await drop(page);
 
@@ -235,6 +305,7 @@ export default async function (page) {
     assert.equal(await page.eval(`${button("drop")}.disabled`), true);
     assert.equal(await page.eval(`${button("new")}.title`), "The connection is read-only");
     assert.equal(await page.eval(`${button("permissions")}.disabled`), true);
+    assert.equal(await page.eval(`${button("copy")}.disabled`), true);
     assert.equal(await page.eval(`${dialog}`), null);
   } finally {
     cleanup();

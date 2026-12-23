@@ -2862,6 +2862,94 @@ async fn manages_databases() {
     }
 }
 
+/// PostgreSQL copies a database with `CREATE DATABASE .. TEMPLATE`: the copy has the rows of
+/// the source, and a source that is in use is refused with a reason the app can show.
+#[tokio::test]
+async fn copies_a_database() {
+    use platypus_core::{DatabaseChange, DatabaseSpec};
+
+    let _serial = SERIAL.lock().await;
+    let (source, copy) = ("platypus_dbm_src", "platypus_dbm_copy");
+    for b in backends().await {
+        if b.config.driver != DriverKind::Postgres {
+            continue;
+        }
+        let dialect = platypus_sql::Dialect::from(b.config.driver);
+        assert!(platypus_sql::databases::attributes(dialect).copy);
+        let conn = b.connect().await;
+        let current = b.config.database.clone();
+        let make = |name: &str, template: Option<&str>| DatabaseChange::Create {
+            spec: DatabaseSpec {
+                name: name.to_owned(),
+                template: template.map(str::to_owned),
+                ..DatabaseSpec::default()
+            },
+        };
+        drop_test_databases(conn.as_ref(), dialect, &current, &[copy, source]).await;
+        let outcome: Result<(), String> = async {
+            apply_database_change(conn.as_ref(), dialect, &current, &make(source, None))
+                .await
+                .map_err(|e| format!("create source: {e}"))?;
+            let mut config = b.config.clone();
+            config.database = source.to_owned();
+            let inside = driver(config.driver)
+                .connect(&config)
+                .await
+                .map_err(|e| format!("connect source: {e}"))?;
+            for sql in [
+                "CREATE TABLE kept (id int)",
+                "INSERT INTO kept VALUES (1), (2), (3)",
+            ] {
+                run(inside.as_ref(), sql)
+                    .await
+                    .map_err(|e| format!("fill source: {e}"))?;
+            }
+
+            // The source is in use: the server refuses and says why.
+            let busy =
+                apply_database_change(conn.as_ref(), dialect, &current, &make(copy, Some(source)))
+                    .await
+                    .expect_err("a template in use is refused");
+            if !busy.to_string().contains("being accessed by other users") {
+                return Err(format!("unexpected refusal: {busy}"));
+            }
+            drop(inside);
+            // The server frees the backend a moment after the connection closes.
+            let mut done = Err(Error::Other("not tried".to_owned()));
+            for _ in 0..20 {
+                done = apply_database_change(
+                    conn.as_ref(),
+                    dialect,
+                    &current,
+                    &make(copy, Some(source)),
+                )
+                .await;
+                if done.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            done.map_err(|e| format!("copy: {e}"))?;
+
+            config.database = copy.to_owned();
+            let in_copy = driver(config.driver)
+                .connect(&config)
+                .await
+                .map_err(|e| format!("connect copy: {e}"))?;
+            let batches = collect(&b, in_copy.as_ref(), "SELECT count(*) FROM kept").await;
+            if cell(&batches[0], 0, 0).as_deref() != Some("3") {
+                return Err(format!("rows of the copy: {:?}", cell(&batches[0], 0, 0)));
+            }
+            Ok(())
+        }
+        .await;
+        drop_test_databases(conn.as_ref(), dialect, &current, &[copy, source]).await;
+        if let Err(e) = outcome {
+            panic!("{}: copy a database: {e}", b.name);
+        }
+    }
+}
+
 /// The load snapshot has its gauges and counters where the server keeps them, the counters
 /// do not go back between two snapshots, and what is missing says why.
 #[tokio::test]
@@ -9439,8 +9527,9 @@ async fn syncs_the_data_of_a_schema() {
 }
 
 /// A parent only in the target that a child there refers to, and the source repoints the child:
-/// the parent's delete must come after the child's update. A table that refers to itself gets a
-/// warning, since its rows are written in key order.
+/// the parent's delete must come after the child's update. A table that refers to itself has
+/// its rows written in dependency order: a child before its parent in key order is inserted
+/// after it, and a subtree is deleted from the leaves up.
 #[tokio::test]
 async fn syncs_a_deleted_parent_after_its_child_is_repointed() {
     use platypus_sql::Dialect;

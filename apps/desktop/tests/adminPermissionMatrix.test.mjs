@@ -7,6 +7,20 @@ const grant = (over = {}) => ({ kind: "database", schema: "shop", object: null, 
 const user = (name, host = null) => ({ name, host, kind: "user", flags: [], member_of: [] });
 const COLUMNS = ["CONNECT", "CREATE", "TEMPORARY"];
 
+test("onDatabase matches the grants SQL Server and ClickHouse return", () => {
+  // SQL Server: a database-class permission has no schema and no object.
+  const mssql = grant({ schema: null, object: null, privilege: "CONNECT" });
+  assert.equal(onDatabase(mssql, "anything", true), true);
+  assert.equal(onDatabase(mssql, "anything"), false);
+  assert.equal(onDatabase(grant({ kind: "schema", schema: "dbo", object: null }), "dbo", true), false, "a schema permission is not the database's");
+  assert.equal(onDatabase(grant({ kind: "table", schema: "dbo", object: "t" }), "dbo", true), false);
+  // ClickHouse: ON db.* is a database grant named by its schema; ON *.* is the server's.
+  assert.equal(onDatabase(grant({ schema: "shop", object: null, privilege: "SELECT" }), "shop"), true);
+  assert.equal(onDatabase(grant({ schema: "shop", object: null }), "other"), false);
+  assert.equal(onDatabase(grant({ kind: "table", schema: "shop", object: "t" }), "shop"), false);
+  assert.equal(onDatabase(grant({ kind: "server", schema: null, object: null }), "shop"), false);
+});
+
 test("onDatabase matches only database grants on that name", () => {
   assert.equal(onDatabase(grant(), "shop"), true);
   assert.equal(onDatabase(grant(), "other"), false);

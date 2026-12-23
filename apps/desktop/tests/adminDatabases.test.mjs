@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   alterSpec,
+  copyBusy,
+  copyForm,
   createSpec,
   dropConfirmed,
   dropRefusal,
@@ -14,8 +16,8 @@ import {
   sortDatabases,
 } from "../src/admin/databasesModel.ts";
 
-const ALL = { owner: true, encoding: true, collation: true, template: true, connection_limit: true, comment: true, rename: true, force_drop: true };
-const NONE = { owner: false, encoding: false, collation: false, template: false, connection_limit: false, comment: false, rename: false, force_drop: false };
+const ALL = { owner: true, encoding: true, collation: true, template: true, connection_limit: true, comment: true, rename: true, force_drop: true, copy: true };
+const NONE = { owner: false, encoding: false, collation: false, template: false, connection_limit: false, comment: false, rename: false, force_drop: false, copy: false };
 const db = (over = {}) => ({ name: "shop", owner: "app", encoding: "UTF8", collation: "en_US", connection_limit: -1, comment: "old", system: false, current: false, ...over });
 
 test("sortDatabases puts the user's first, then by name", () => {
@@ -91,4 +93,27 @@ test("matchesDatabase looks at name, owner and comment", () => {
   assert.equal(matchesDatabase(db(), "app"), true);
   assert.equal(matchesDatabase(db(), "old"), true);
   assert.equal(matchesDatabase(db(), "zzz"), false);
+});
+
+test("copyForm names the copy after the database and uses it as the template", () => {
+  const form = copyForm(db(), ["shop", "other"]);
+  assert.equal(form.name, "shop_copy");
+  assert.equal(form.template, "shop");
+  assert.equal(form.owner, "");
+  assert.equal(copyForm(db(), ["shop", "shop_copy"]).name, "shop_copy2");
+  assert.equal(copyForm(db(), ["shop", "SHOP_COPY", "shop_copy2"]).name, "shop_copy3");
+});
+
+test("a copy is a create with the template set, and only where the server takes one", () => {
+  const form = copyForm(db(), []);
+  const spec = createSpec(form, ALL);
+  assert.equal(spec.name, "shop_copy");
+  assert.equal(spec.template, "shop");
+  assert.equal(createSpec(form, NONE).template, null);
+  assert.equal(formProblem(form, false), null);
+});
+
+test("copyBusy recognises the refusal of a template in use", () => {
+  assert.equal(copyBusy("55006: source database \"shop\" is being accessed by other users"), true);
+  assert.equal(copyBusy("database \"x\" already exists"), false);
 });

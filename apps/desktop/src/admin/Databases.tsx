@@ -9,7 +9,7 @@ import { PermissionMatrixDialog } from "./PermissionMatrixDialog";
 import { dropRefusal, formatSize, matchesDatabase, sortDatabases } from "./databasesModel";
 
 /** The dialog that is open. */
-type Dialog = { kind: "permissions"; database: DatabaseInfo } | { kind: "new" } | { kind: "edit"; database: DatabaseInfo } | { kind: "drop"; database: DatabaseInfo };
+type Dialog = { kind: "permissions"; database: DatabaseInfo } | { kind: "new" } | { kind: "copy"; database: DatabaseInfo } | { kind: "edit"; database: DatabaseInfo } | { kind: "drop"; database: DatabaseInfo };
 
 interface Props {
   connection: SavedConnection;
@@ -76,6 +76,11 @@ export function Databases({ connection, active, refresh, security, sideSession }
         <button disabled={!options || !!readOnly} title={readOnly} data-action="new" onClick={() => setDialog({ kind: "new" })}>
           {t("New database…")}
         </button>
+        {options?.copy && (
+          <button disabled={!chosen || !!readOnly} title={readOnly} data-action="copy" onClick={() => chosen && setDialog({ kind: "copy", database: chosen })}>
+            {t("Copy…")}
+          </button>
+        )}
         <button disabled={!chosen || !!readOnly} title={readOnly} data-action="edit" onClick={() => chosen && setDialog({ kind: "edit", database: chosen })}>
           {t("Edit…")}
         </button>
@@ -151,6 +156,7 @@ export function Databases({ connection, active, refresh, security, sideSession }
         <PermissionMatrixDialog connection={connection} sideSession={sideSession} database={dialog.database.name} onClose={() => setDialog(null)} />
       )}
       {env && dialog?.kind === "new" && <DatabaseDialog env={env} />}
+      {env && dialog?.kind === "copy" && <DatabaseDialog env={env} copyOf={dialog.database} taken={(databases ?? []).map((d) => d.name)} />}
       {env && dialog?.kind === "edit" && <DatabaseDialog env={env} existing={dialog.database} />}
       {env && dialog?.kind === "drop" && <DropDatabaseDialog env={env} database={dialog.database} />}
     </div>

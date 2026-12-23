@@ -6,6 +6,8 @@ import { msg, t } from "../i18n";
 import { workbench } from "../workbench";
 import {
   alterSpec,
+  copyBusy,
+  copyForm,
   createSpec,
   type DatabaseForm,
   type DatabaseProblem,
@@ -48,12 +50,14 @@ interface FrameProps {
   problem?: string | null;
   /** Something else keeps the primary button off (the name not typed yet). */
   blocked?: boolean;
+  /** Explains a refusal the server gives (`null` where there is nothing to add). */
+  hint?: (message: string) => string | null;
   children: ReactNode;
 }
 
 /** The frame of the dialogs: the form, the statements it makes, and the button that runs
  *  them. */
-function Frame({ env, title, description, confirm, danger, change, problem, blocked, children }: FrameProps) {
+function Frame({ env, title, description, confirm, danger, change, problem, blocked, hint, children }: FrameProps) {
   const { connection } = env;
   const key = change ? JSON.stringify(change) : null;
   /** The statements written for the change with this key, or why they could not be. */
@@ -135,6 +139,11 @@ function Frame({ env, title, description, confirm, danger, change, problem, bloc
             {error}
           </div>
         )}
+        {error && hint?.(error) && (
+          <div className="notice warn small" data-field="run-hint">
+            {hint(error)}
+          </div>
+        )}
         <div className="actions">
           <button
             type="button"
@@ -174,9 +183,9 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 /** The form of a database, to create or, with `existing`, to change. Only the fields the
  *  server takes are shown; what it cannot change on an existing database is left to its
  *  refusal, which the preview shows. */
-export function DatabaseDialog({ env, existing }: { env: DatabaseEnv; existing?: DatabaseInfo }) {
+export function DatabaseDialog({ env, existing, copyOf, taken = [] }: { env: DatabaseEnv; existing?: DatabaseInfo; copyOf?: DatabaseInfo; taken?: string[] }) {
   const { options } = env;
-  const [form, setForm] = useState<DatabaseForm>(() => (existing ? formOf(existing) : emptyForm()));
+  const [form, setForm] = useState<DatabaseForm>(() => (existing ? formOf(existing) : copyOf ? copyForm(copyOf, taken) : emptyForm()));
   const set = (patch: Partial<DatabaseForm>) => setForm((f) => ({ ...f, ...patch }));
   const editing = !!existing;
   const problem = formProblem(form, editing);
@@ -188,13 +197,16 @@ export function DatabaseDialog({ env, existing }: { env: DatabaseEnv; existing?:
   return (
     <Frame
       env={env}
-      title={existing ? t("Edit {name}", { name: existing.name }) : t("New database")}
+      title={existing ? t("Edit {name}", { name: existing.name }) : copyOf ? t("Copy {name}", { name: copyOf.name }) : t("New database")}
       description={
         editing
           ? t("Changes the attributes of the database; only what differs is written.")
-          : t("Creates the database on the server.")
+          : copyOf
+            ? t("Creates a database with the tables and rows of {name}. The server needs nobody else connected to {name} while it copies.", { name: copyOf.name })
+            : t("Creates the database on the server.")
       }
-      confirm={editing ? t("Save") : t("Create")}
+      confirm={editing ? t("Save") : copyOf ? t("Copy") : t("Create")}
+      hint={copyOf ? (m) => (copyBusy(m) ? t("Close the other connections to {name} (the Connections column shows how many there are) and copy again.", { name: copyOf.name }) : null) : undefined}
       change={change}
       problem={problem ? PROBLEMS[problem] : null}
     >
@@ -214,7 +226,7 @@ export function DatabaseDialog({ env, existing }: { env: DatabaseEnv; existing?:
         )}
         {!editing && options.template && (
           <Field label={t("Template")}>
-            <input value={form.template} data-field="template" onChange={(e) => set({ template: e.target.value })} />
+            <input value={form.template} data-field="template" disabled={!!copyOf} onChange={(e) => set({ template: e.target.value })} />
           </Field>
         )}
       </div>

@@ -64,6 +64,18 @@ export const emptyForm = (): DatabaseForm => ({
   renameTo: "",
 });
 
+/** The form that copies `info`: the database is its template, and the name is the first free
+ *  `<name>_copy`, `<name>_copy2`, … among `taken`. */
+export function copyForm(info: DatabaseInfo, taken: string[]): DatabaseForm {
+  const used = new Set(taken.map((n) => n.toLowerCase()));
+  let name = `${info.name}_copy`;
+  for (let n = 2; used.has(name.toLowerCase()); n += 1) name = `${info.name}_copy${n}`;
+  return { ...emptyForm(), name, template: info.name };
+}
+
+/** Whether `message` is the server's refusal to copy a database somebody is connected to. */
+export const copyBusy = (message: string) => /being accessed by other users|source database .* is being accessed/i.test(message);
+
 /** Why the form cannot be turned into a change yet, if it cannot. */
 export function formProblem(form: DatabaseForm, editing: boolean): DatabaseProblem | null {
   if (!editing && !form.name.trim()) return "name";
