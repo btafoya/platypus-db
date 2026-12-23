@@ -1530,7 +1530,7 @@ duplicare tipi o metodi.
 | **SQL Server**: crea, modifica (collation, recovery model), elimina | P2 | D |
 | ⛔ **Oracle**: "database" come schema/utente o PDB, con testi dell'interfaccia adatti | P2 | D |
 | **ClickHouse**: crea, modifica (engine, comment), elimina | P2 | D |
-| ⏭ **Database su file** (SQLite, DuckDB, libSQL): crea ed elimina il file, con conferma | P2 | D |
+| ⛔ **Database su file** (SQLite, DuckDB, libSQL): crea ed elimina il file, con conferma (scartato: un file nuovo si crea già dal dialog della connessione) | P2 | D |
 | **Vista dei permessi "per database" e "per utente"** nella matrice | P2 | N |
 | **Conformance**: crea → modifica → elimina e grant → revoke su ogni driver con i container Docker | P1 | P |
 | **Scenari E2E** corposi: crea, modifica, elimina con nome sbagliato (errore), grant e revoke dalla matrice, connessione di sola lettura che blocca, driver non supportato senza la scheda | P1 | P |
