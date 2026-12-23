@@ -9150,8 +9150,8 @@ async fn compares_table_data() {
                 .unwrap_or_else(|e| panic!("{}: {sql}: {e}", b.name));
         }
         let options = CompareOptions {
-            filter: None,
             delete_missing: true,
+            ..CompareOptions::default()
         };
         let diff = compare_data(conn, conn, d, (&src, &dst), &options)
             .await
@@ -9182,7 +9182,7 @@ async fn compares_table_data() {
         // A filter narrows both tables.
         let narrow = CompareOptions {
             filter: Some("id = 1".to_owned()),
-            delete_missing: false,
+            ..CompareOptions::default()
         };
         let filtered = compare_data(conn, conn, d, (&src, &dst), &narrow)
             .await
@@ -9190,6 +9190,250 @@ async fn compares_table_data() {
         assert_eq!(filtered.same, 2, "{}", b.name);
         for t in [&src, &dst] {
             let _ = run(conn, &format!("DROP TABLE {}", q(t))).await;
+        }
+    }
+}
+
+/// The data sync with a key of the user's choosing, a column mapping and an excluded column:
+/// compared, applied in one transaction and compared again, nothing differs; a failing
+/// statement rolls the whole transaction back and names itself.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn syncs_table_data_with_a_key_and_a_mapping() {
+    use platypus_sql::Dialect;
+    use platypus_transfer::compare::{CompareOptions, TableRef, compare_data};
+    use platypus_transfer::sync::apply_statements;
+
+    let _serial = SERIAL.lock().await;
+    for b in backends().await {
+        let d = Dialect::from(b.config.driver);
+        match d {
+            Dialect::Postgres if b.name == "postgres" => {}
+            Dialect::MySql | Dialect::SqlServer | Dialect::DuckDb => {}
+            Dialect::Sqlite if b.name == "sqlite" => {}
+            _ => continue,
+        }
+        let conn = b.connect().await;
+        let conn = &*conn;
+        let table = |name: &str| TableRef {
+            schema: b.schema.clone(),
+            name: name.to_owned(),
+        };
+        let (src, dst) = (table("conf_sync_src"), table("conf_sync_dst"));
+        let q = |t: &TableRef| d.qualified(Some(&t.schema), &t.name);
+        let text = if d == Dialect::SqlServer {
+            "nvarchar(50)"
+        } else {
+            "varchar(50)"
+        };
+        for t in [&src, &dst] {
+            let _ = run(conn, &format!("DROP TABLE {}", q(t))).await;
+        }
+        for sql in [
+            format!(
+                "CREATE TABLE {} (id int PRIMARY KEY, code {text}, name {text}, note {text})",
+                q(&src)
+            ),
+            format!(
+                "CREATE TABLE {} (ident int PRIMARY KEY, code {text}, title {text}, note {text})",
+                q(&dst)
+            ),
+            format!(
+                "INSERT INTO {} VALUES (1, 'a', 'Alpha', 'x'), (2, 'b', 'Beta', 'x'), (3, 'c', 'Gamma', 'x')",
+                q(&src)
+            ),
+            // `b` differs, `c` is missing, `z` is only here; the notes differ but are excluded.
+            format!(
+                "INSERT INTO {} VALUES (1, 'a', 'Alpha', 'y'), (2, 'b', 'beta', 'y'), (90, 'z', 'Zeta', 'y')",
+                q(&dst)
+            ),
+        ] {
+            run(conn, &sql)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {sql}: {e}", b.name));
+        }
+        let options = CompareOptions {
+            key: Some(vec!["code".to_owned()]),
+            column_map: Some(vec![
+                ("id".to_owned(), "ident".to_owned()),
+                ("name".to_owned(), "title".to_owned()),
+            ]),
+            exclude: vec!["note".to_owned()],
+            delete_missing: true,
+            ..CompareOptions::default()
+        };
+        let diff = compare_data(conn, conn, d, (&src, &dst), &options)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", b.name));
+        assert_eq!(
+            (diff.same, diff.added, diff.changed, diff.removed),
+            (1, 1, 1, 1),
+            "{}: {:?}",
+            b.name,
+            diff.samples
+        );
+        assert_eq!(diff.key, ["code"], "{}", b.name);
+        // The statements write the target's names.
+        assert!(
+            diff.statements.iter().any(|s| s.contains("title")),
+            "{}: {:?}",
+            b.name,
+            diff.statements
+        );
+
+        // A statement that fails undoes the ones before it, and says which it was.
+        let count = || format!("SELECT COUNT(*) FROM {}", q(&dst));
+        let rows = |sql: String| async move {
+            let mut stream = match execute(conn, &sql).await.unwrap() {
+                ExecResult::Rows(s) => s,
+                ExecResult::Affected { .. } => panic!("no rows"),
+            };
+            let batch = stream.next().await.unwrap().unwrap();
+            platypus_transfer::import::rows_text(&batch).unwrap()[0][0]
+                .clone()
+                .unwrap()
+        };
+        let before = rows(count()).await;
+        let broken = vec![
+            format!(
+                "INSERT INTO {} (ident, code, title) VALUES (500, 'new', 'N')",
+                q(&dst)
+            ),
+            format!(
+                "INSERT INTO {} (ident, code, title) VALUES (1, 'dup', 'D')",
+                q(&dst)
+            ),
+            format!("DELETE FROM {}", q(&dst)),
+        ];
+        let failed = apply_statements(conn, &broken).await.unwrap_err();
+        assert_eq!(failed.number, 2, "{}: {failed:?}", b.name);
+        assert!(failed.statement.contains("'dup'"), "{}", b.name);
+        assert_eq!(rows(count()).await, before, "{}: rolled back", b.name);
+        assert!(
+            conn.transaction().autocommit,
+            "{}: autocommit restored",
+            b.name
+        );
+        assert!(!conn.transaction().open, "{}", b.name);
+
+        // The real statements, in one transaction: compared again, nothing differs.
+        let done = apply_statements(conn, &diff.statements)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e:?}", b.name));
+        assert_eq!(done, diff.statements.len(), "{}", b.name);
+        let again = compare_data(conn, conn, d, (&src, &dst), &options)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", b.name));
+        assert_eq!(
+            (again.same, again.statements.len()),
+            (3, 0),
+            "{}: {:?}",
+            b.name,
+            again.samples
+        );
+        // The excluded column was not touched.
+        let notes = rows(format!("SELECT COUNT(*) FROM {} WHERE note = 'y'", q(&dst))).await;
+        assert_eq!(notes, "2", "{}", b.name);
+        for t in [&src, &dst] {
+            let _ = run(conn, &format!("DROP TABLE {}", q(t))).await;
+        }
+    }
+}
+
+/// The data of a whole schema: tables matched by name, summarized, and synchronized parents
+/// before children; compared again, no table differs.
+#[tokio::test]
+async fn syncs_the_data_of_a_schema() {
+    use platypus_sql::Dialect;
+    use platypus_transfer::compare::CompareOptions;
+    use platypus_transfer::sync::{
+        Ends, apply_statements, compare_schema_data, schema_data_statements,
+    };
+
+    let _serial = SERIAL.lock().await;
+    for b in backends().await {
+        if b.name != "postgres" {
+            continue;
+        }
+        let conn = b.connect().await;
+        let conn = &*conn;
+        for schema in ["conf_ds_a", "conf_ds_b"] {
+            run(conn, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                .await
+                .unwrap();
+            run(conn, &format!("CREATE SCHEMA {schema}")).await.unwrap();
+            for sql in [
+                format!("CREATE TABLE {schema}.parent (id int PRIMARY KEY, name text)"),
+                format!(
+                    "CREATE TABLE {schema}.child (id int PRIMARY KEY, parent_id int REFERENCES {schema}.parent (id), n int)"
+                ),
+                format!("CREATE TABLE {schema}.same (id int PRIMARY KEY)"),
+            ] {
+                run(conn, &sql).await.unwrap();
+            }
+        }
+        for sql in [
+            "INSERT INTO conf_ds_a.parent VALUES (1, 'one'), (2, 'two')",
+            "INSERT INTO conf_ds_a.child VALUES (1, 1, 5), (2, 2, 6)",
+            "INSERT INTO conf_ds_a.same VALUES (1)",
+            "INSERT INTO conf_ds_b.parent VALUES (1, 'old'), (9, 'gone')",
+            "INSERT INTO conf_ds_b.child VALUES (9, 9, 1)",
+            "INSERT INTO conf_ds_b.same VALUES (1)",
+            "CREATE TABLE conf_ds_a.only_source (id int PRIMARY KEY)",
+            "CREATE TABLE conf_ds_b.only_target (id int PRIMARY KEY)",
+        ] {
+            run(conn, sql).await.unwrap();
+        }
+        let ends = Ends {
+            source: conn,
+            target: conn,
+            dialect: Dialect::Postgres,
+            source_schema: "conf_ds_a",
+            target_schema: "conf_ds_b",
+        };
+        let options = CompareOptions {
+            delete_missing: true,
+            ..CompareOptions::default()
+        };
+        let summary = compare_schema_data(&ends, &options).await.unwrap();
+        let by = |n: &str| summary.iter().find(|s| s.source == n).unwrap();
+        let counts = |n: &str| {
+            let s = by(n);
+            (s.same, s.added, s.changed, s.removed, s.skipped.is_some())
+        };
+        assert_eq!(counts("parent"), (0, 1, 1, 1, false), "{summary:?}");
+        assert_eq!(counts("child"), (0, 2, 0, 1, false), "{summary:?}");
+        assert_eq!(counts("same"), (1, 0, 0, 0, false), "{summary:?}");
+        assert!(by("only_source").skipped.is_some() && by("only_source").target.is_none());
+        assert!(by("only_target").skipped.is_some());
+        let position = |n: &str| summary.iter().position(|s| s.source == n).unwrap();
+        assert!(position("parent") < position("child"), "{summary:?}");
+
+        let tables = ["child".to_owned(), "parent".to_owned()];
+        let plan = schema_data_statements(&ends, &tables, &options)
+            .await
+            .unwrap();
+        assert_eq!(plan.tables[0].table, "parent");
+        // The child's delete runs before the parent's, the parent's insert before the child's.
+        let at = |needle: &str| {
+            plan.statements
+                .iter()
+                .position(|s| s.contains(needle))
+                .unwrap()
+        };
+        assert!(at("DELETE FROM conf_ds_b.child") < at("DELETE FROM conf_ds_b.parent"));
+        assert!(at("INSERT INTO conf_ds_b.parent") < at("INSERT INTO conf_ds_b.child"));
+        apply_statements(conn, &plan.statements)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let again = compare_schema_data(&ends, &options).await.unwrap();
+        for s in again.iter().filter(|s| s.only_in.is_none()) {
+            assert_eq!((s.added, s.changed, s.removed), (0, 0, 0), "{again:?}");
+        }
+        for schema in ["conf_ds_a", "conf_ds_b"] {
+            run(conn, &format!("DROP SCHEMA {schema} CASCADE"))
+                .await
+                .unwrap();
         }
     }
 }
