@@ -3,6 +3,7 @@
 mod agent;
 mod applog;
 mod commands;
+mod compare_profiles;
 mod copy;
 mod display;
 mod error;
@@ -191,6 +192,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         dir(app, false)
             .ok()
             .map(|d| d.join("transfer-profiles.json")),
+    ));
+    app.manage(compare_profiles::CompareProfiles::open(
+        dir(app, false)
+            .ok()
+            .map(|d| d.join("compare-profiles.json")),
     ));
     app.manage(saved_results::SavedResults::open(
         dir(app, false).ok().map(|d| d.join("saved-results")),
@@ -627,6 +633,9 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         commands::profiles::save_transfer_profile,
         commands::profiles::delete_transfer_profile,
         commands::profiles::run_transfer_profile,
+        commands::compare_profiles::list_compare_profiles,
+        commands::compare_profiles::save_compare_profile,
+        commands::compare_profiles::delete_compare_profile,
         commands::querylog::query_log,
         commands::querylog::clear_query_log,
         commands::objects::object_ddl,

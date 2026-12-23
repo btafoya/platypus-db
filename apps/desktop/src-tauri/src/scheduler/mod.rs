@@ -165,12 +165,38 @@ impl Scheduler {
             .map(|s| s.name.clone())
     }
 
+    /// The name of a task that runs the comparison profile `id`, if there is one.
+    pub fn using_compare(&self, id: Uuid) -> Option<String> {
+        lock(&self.saved)
+            .schedules
+            .iter()
+            .find(|s| matches!(s.task, plan::Task::Compare { compare_id } if compare_id == id))
+            .map(|s| s.name.clone())
+    }
+
     /// Gives the tasks that run the profile `id` its first connection and database.
     pub fn follow_profile(&self, id: Uuid, (connection_id, database): (Uuid, Option<String>)) {
         let mut saved = lock(&self.saved);
         let mut changed = false;
         for s in &mut saved.schedules {
             if matches!(s.task, plan::Task::Profile { profile_id } if profile_id == id)
+                && (s.connection_id, &s.database) != (connection_id, &database)
+            {
+                (s.connection_id, s.database) = (connection_id, database.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.write(&saved);
+        }
+    }
+
+    /// Gives the tasks that run the comparison profile `id` its source connection and database.
+    pub fn follow_compare(&self, id: Uuid, (connection_id, database): (Uuid, Option<String>)) {
+        let mut saved = lock(&self.saved);
+        let mut changed = false;
+        for s in &mut saved.schedules {
+            if matches!(s.task, plan::Task::Compare { compare_id } if compare_id == id)
                 && (s.connection_id, &s.database) != (connection_id, &database)
             {
                 (s.connection_id, s.database) = (connection_id, database.clone());

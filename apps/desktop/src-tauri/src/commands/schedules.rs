@@ -25,6 +25,7 @@ use super::connections::{InitChoice, SavedConfig, saved_config};
 use super::profiles::start as start_profile;
 use super::schema_history::{SchemaRef, take};
 use super::{AppState, connect, lock, plugins, read_only_error, sql};
+use crate::compare_profiles::{CompareKind, CompareProfiles};
 use crate::error::{CommandError, CommandResult};
 use crate::export::ExportEvent;
 use crate::profiles::{ProfileTask, Profiles};
@@ -90,7 +91,7 @@ async fn run(app: AppHandle, schedule: Schedule, attempt: u32, manual: bool) {
     let started = Utc::now();
     let outcome = execute(
         &app.state::<AppState>(),
-        &app.state::<Profiles>(),
+        (&app.state::<Profiles>(), &app.state::<CompareProfiles>()),
         &schedule,
         started,
         &app_hooks(app.clone()),
@@ -118,7 +119,7 @@ async fn run(app: AppHandle, schedule: Schedule, attempt: u32, manual: bool) {
 /// What the task did, and the file it wrote; or why it failed.
 async fn execute(
     state: &AppState,
-    profiles: &Profiles,
+    (profiles, compares): (&Profiles, &CompareProfiles),
     schedule: &Schedule,
     started: chrono::DateTime<Utc>,
     hooks: &StatementHooks,
@@ -126,6 +127,11 @@ async fn execute(
     // A profile opens the connections it names, and checks each.
     if let Task::Profile { profile_id } = &schedule.task {
         return run_profile(state, profiles, schedule, *profile_id, started).await;
+    }
+    if let Task::Compare { compare_id } = &schedule.task {
+        return run_compare(state, compares, *compare_id)
+            .await
+            .map(|m| (m, None));
     }
     let saved = unattended(state, schedule.connection_id, schedule.database.clone())
         .await
@@ -176,7 +182,7 @@ async fn execute(
         Task::Snapshot { schema } => run_snapshot(state, &saved, schedule, schema)
             .await
             .map(|m| (m, None)),
-        Task::Profile { .. } => unreachable!("run before"),
+        Task::Profile { .. } | Task::Compare { .. } => unreachable!("run before"),
     }
 }
 
@@ -244,6 +250,77 @@ async fn run_snapshot(
         SnapshotOutcome::Taken(_) => "Snapshot taken".to_owned(),
         SnapshotOutcome::Unchanged(_) => "No changes since the last snapshot".to_owned(),
     })
+}
+
+/// Compares the schemas of the comparison profile `compare_id`, without the differences its
+/// user unticked. Nothing to change is a good run; a difference fails it, with what differs
+/// as the message, so that the list of tasks (and its retries) say so as for any failed run.
+async fn run_compare(
+    state: &AppState,
+    compares: &CompareProfiles,
+    compare_id: Uuid,
+) -> Result<String, String> {
+    let profile = compares
+        .get(compare_id)
+        .ok_or("the comparison profile is gone")?;
+    if profile.kind != CompareKind::Schema {
+        return Err(format!("{} does not compare schemas", profile.name));
+    }
+    let open = |side: &crate::compare_profiles::Side| {
+        let (id, database) = (side.connection_id, side.database.clone());
+        async move {
+            let saved = unattended(state, id, database)
+                .await
+                .map_err(|e| e.message().to_owned())?;
+            let conn = connect(&saved.config).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((conn, saved.config.driver, saved.label))
+        }
+    };
+    let (source, source_driver, source_label) = open(&profile.source).await?;
+    let (target, target_driver, target_label) = open(&profile.target).await?;
+    let dialect = platypus_sql::Dialect::from(source_driver);
+    if dialect != platypus_sql::Dialect::from(target_driver) {
+        return Err("Schemas can be compared only between databases of the same kind.".to_owned());
+    }
+    let found = platypus_schema::compare_changes(
+        source.as_ref(),
+        target.as_ref(),
+        dialect,
+        &profile.source.schema,
+        &profile.target.schema,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let kept: Vec<_> = found
+        .changes
+        .iter()
+        .filter(|c| !profile.excluded.contains(&c.id))
+        .collect();
+    let at = format!(
+        "{target_label} · {} compared with {source_label} · {}",
+        profile.target.schema, profile.source.schema
+    );
+    match differences(&kept) {
+        Some(summary) => Err(format!("{at}: {summary}")),
+        None => Ok(format!("{at}: no differences")),
+    }
+}
+
+/// What the differences are, as a sentence: `3 differences: 1 new, 1 changed, 1 only in
+/// the target`. `None` when there are none.
+fn differences(changes: &[&platypus_schema::ObjectChange]) -> Option<String> {
+    use platypus_schema::ObjectChangeKind as ChangeKind;
+    if changes.is_empty() {
+        return None;
+    }
+    let count = |kind| changes.iter().filter(|c| c.change == kind).count();
+    Some(format!(
+        "{} differences: {} new, {} changed, {} only in the target",
+        changes.len(),
+        count(ChangeKind::New),
+        count(ChangeKind::Changed),
+        count(ChangeKind::Gone)
+    ))
 }
 
 /// Runs the profile `profile_id` for `schedule`: an export goes to the task's folder when it
@@ -545,8 +622,14 @@ pub fn save_schedule(
     app: AppHandle,
     scheduler: State<'_, Scheduler>,
     profiles: State<'_, Profiles>,
+    compares: State<'_, CompareProfiles>,
     mut schedule: Schedule,
 ) -> CommandResult<Vec<ScheduleView>> {
+    if let Task::Compare { compare_id } = schedule.task {
+        compares
+            .follow(&mut schedule, compare_id)
+            .map_err(|e| CommandError::new("invalid", e))?;
+    }
     if let Task::Profile { profile_id } = schedule.task {
         profiles
             .follow(&mut schedule, profile_id)
@@ -683,16 +766,31 @@ mod tests {
 
     /// A state whose store holds one SQLite connection on `db`; returns its id.
     fn sqlite_state(dir: &Path, db: &Path) -> (AppState, Uuid) {
+        let (state, ids) = sqlite_states(dir, &[db]);
+        (state, ids[0])
+    }
+
+    /// A state with a saved SQLite connection per file of `dbs`.
+    fn sqlite_states(dir: &Path, dbs: &[&Path]) -> (AppState, Vec<Uuid>) {
         use platypus_store::{ConnectionStore, MemorySecrets, PasswordUpdate, SavedConnection};
         let mut store = ConnectionStore::open(
             dir.join("connections.toml"),
             Arc::new(MemorySecrets::default()),
         )
         .unwrap();
-        let mut saved = SavedConnection::new("Scheduled", platypus_core::DriverKind::Sqlite);
-        saved.database = db.display().to_string();
-        let id = saved.id;
-        store.save(saved, PasswordUpdate::Keep).unwrap();
+        let mut ids = Vec::new();
+        for (n, db) in dbs.iter().enumerate() {
+            // The first keeps the name the tests of one connection know.
+            let name = if n == 0 {
+                "Scheduled".to_owned()
+            } else {
+                format!("Scheduled {n}")
+            };
+            let mut saved = SavedConnection::new(name, platypus_core::DriverKind::Sqlite);
+            saved.database = db.display().to_string();
+            ids.push(saved.id);
+            store.save(saved, PasswordUpdate::Keep).unwrap();
+        }
         let state = AppState::new(
             (Ok(store), None),
             Err("no vault".to_owned()),
@@ -702,7 +800,7 @@ mod tests {
             Err("no settings".to_owned()),
             Err("no scripts".to_owned()),
         );
-        (state, id)
+        (state, ids)
     }
 
     fn no_hooks(
@@ -717,7 +815,15 @@ mod tests {
         profiles: &Profiles,
         schedule: &Schedule,
     ) -> Result<(String, Option<PathBuf>), String> {
-        execute(state, profiles, schedule, Utc::now(), &no_hooks).await
+        let compares = CompareProfiles::open(None);
+        execute(
+            state,
+            (profiles, &compares),
+            schedule,
+            Utc::now(),
+            &no_hooks,
+        )
+        .await
     }
 
     /// A hook sees each statement of a script as it comes, before it runs: what came before stands,
@@ -760,9 +866,15 @@ mod tests {
             })
             .boxed()
         };
-        let error = execute(&state, &profiles, &s, Utc::now(), &guard)
-            .await
-            .unwrap_err();
+        let error = execute(
+            &state,
+            (&profiles, &CompareProfiles::open(None)),
+            &s,
+            Utc::now(),
+            &guard,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             error,
             "statement 2: The plugin “Guard” blocked this: no drops"
@@ -997,5 +1109,68 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert!(list.iter().all(|m| m.how == SnapshotHow::Scheduled));
         assert_eq!(list[0].tables, 1);
+    }
+
+    /// A comparison task passes when the schemas match (or the differences are unticked in
+    /// the profile) and fails, naming the differences, when they do not.
+    #[tokio::test]
+    async fn compare_tasks_fail_when_the_schemas_differ() {
+        use crate::compare_profiles::{CompareKind, CompareProfile, Side};
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.db"), dir.path().join("b.db"));
+        let (state, ids) = sqlite_states(dir.path(), &[&a, &b]);
+        for (id, sql) in [
+            (ids[0], "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"),
+            (ids[1], "CREATE TABLE t (id INTEGER PRIMARY KEY)"),
+        ] {
+            let saved = saved_config(&state, id, None, None, InitChoice::Skip)
+                .await
+                .unwrap();
+            let conn = connect(&saved.config).await.unwrap();
+            conn.execute(sql, &ExecOptions::default()).await.unwrap();
+        }
+        let side = |id| Side {
+            connection_id: id,
+            database: None,
+            schema: "main".to_owned(),
+            table: None,
+        };
+        let compares = CompareProfiles::open(None);
+        let profile = compares
+            .put(
+                CompareProfile {
+                    id: Uuid::new_v4(),
+                    name: "a to b".to_owned(),
+                    kind: CompareKind::Schema,
+                    source: side(ids[0]),
+                    target: side(ids[1]),
+                    output: None,
+                    excluded: Vec::new(),
+                    data: None,
+                },
+                |_| true,
+            )
+            .unwrap();
+        let mut s = schedule(
+            Task::Compare {
+                compare_id: profile.id,
+            },
+            None,
+        );
+        compares.follow(&mut s, profile.id).unwrap();
+        assert_eq!(s.problem(), None);
+        let profiles = Profiles::open(None);
+        let run = || execute(&state, (&profiles, &compares), &s, Utc::now(), &no_hooks);
+        let error = run().await.unwrap_err();
+        assert!(error.contains("1 differences: 0 new, 1 changed"), "{error}");
+        // Unticked in the profile: the run keeps them out.
+        let mut skipped = profile.clone();
+        skipped.excluded = vec!["table:t".to_owned()];
+        compares.put(skipped, |_| true).unwrap();
+        let ok = run().await.unwrap().0;
+        assert!(ok.ends_with("no differences"), "{ok}");
+        // A profile deleted since: the run says so.
+        compares.delete(profile.id).unwrap();
+        assert!(run().await.unwrap_err().contains("gone"));
     }
 }
