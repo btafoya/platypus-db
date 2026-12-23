@@ -1534,6 +1534,7 @@ duplicare tipi o metodi.
 | **Vista dei permessi "per database" e "per utente"** nella matrice | P2 | N |
 | **Conformance**: crea → modifica → elimina e grant → revoke su ogni driver con i container Docker | P1 | P |
 | **Scenari E2E** corposi: crea, modifica, elimina con nome sbagliato (errore), grant e revoke dalla matrice, connessione di sola lettura che blocca, driver non supportato senza la scheda | P1 | P |
+| **SQL Server, ClickHouse e MariaDB provati con Docker**: conformance di `manages_databases`, matrice dei permessi (mappatura dei privilegi di database di SQL Server) e scenario E2E `admin-databases-postgres` (scritti, mai eseguiti) | P2 | P |
 | **Copia di un database** (stesso server) e **rinomina** dove il motore lo permette | P3 | N |
 | **MongoDB, Redis, Cassandra, Search**: gestione dei database/keyspace/indici con le stesse finestre | P3 | N |
 | Documentazione: [FEATURES.md](../user/FEATURES.md), `EXTENDING.md` (come un driver espone `database_admin`) | P2 | P |
@@ -1596,6 +1597,10 @@ gruppo aperto
 | **Conformance**: per ogni driver confronta, applica e confronta di nuovo senza più differenze, per ogni tipo di oggetto e per la sincronizzazione dati | P1 | P |
 | **Scenari E2E** corposi: spuntare e togliere differenze, applicare, errore a metà (script fermo e messaggio), sola lettura, sincronizzazione di uno schema, ripristino della transazione | P1 | P |
 | Chiavi esterne, indici e vincoli CHECK delle tabelle già coperti restano com'erano; **colonna rinominata** riconosciuta (stesso tipo e posizione) invece di eliminata e aggiunta, con conferma | P3 | N |
+| **Righe di una tabella autoreferente** ordinate per dipendenza (INSERT genitori per primi, DELETE figli per primi) nella sincronizzazione dati, invece dell'avviso | P3 | N |
+| **Cambio di tipo di colonna in una vista** riconosciuto nel confronto (oggi solo il testo del DDL) | P3 | N |
+| **Controlli lato backend** per `apply_data_sync` e `apply_table_script`: produzione e UPDATE/DELETE senza WHERE oggi sono solo nel frontend | P3 | L |
+| **SQL Server, Oracle e MariaDB provati con Docker**: confronto oggetti e sincronizzazione dati, conformance e scenari E2E (scritti, mai eseguiti) | P2 | P |
 | **Profili di confronto salvati** (origine, destinazione, oggetti scelti) e riesecuzione con un clic | P3 | D |
 | **Confronto pianificato** con avviso se compaiono differenze (schede di pianificazione del gruppo J) | P3 | N |
 | **Tra database di tipo diverso** (es. PostgreSQL → MySQL) con la traduzione dei tipi | P3 | N |
