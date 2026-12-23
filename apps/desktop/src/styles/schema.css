@@ -576,3 +576,41 @@
   flex-direction: column;
   gap: var(--space-8);
 }
+
+/* Data synchronization: the options of a table comparison and the dialogs that apply it. */
+.modal.schema-data-sync,
+.modal.apply-sync {
+  width: min(860px, calc(100vw - 32px));
+}
+
+.data-compare-options fieldset {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  margin: 0 0 var(--space-8);
+}
+
+.data-compare-options .row.wrap {
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.data-sync-tables {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.data-sync-tables th,
+.data-sync-tables td {
+  padding: 2px var(--space-8);
+  text-align: left;
+}
+
+.schema-data-sync .sync-preview {
+  max-height: 30vh;
+  overflow: auto;
+  margin: 0;
+  padding: var(--space-8);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  white-space: pre-wrap;
+}

@@ -1385,11 +1385,47 @@ interface TableRef {
   name: string;
 }
 
-interface CompareOptions {
+export interface CompareOptions {
   /** A condition both tables are read with. */
   filter: string | null;
   /** Whether the rows only in the target are deleted. */
   delete_missing: boolean;
+  /** The source columns the rows are matched by; absent for the primary key or a unique key. */
+  key?: string[] | null;
+  /** `[source column, target column]` for the columns the target names differently. */
+  column_map?: [string, string][] | null;
+  /** Source columns left out of the comparison. */
+  exclude?: string[];
+}
+
+/** What comparing a table of the source schema with its namesake of the target found. */
+export interface TableSyncSummary {
+  source: string;
+  /** `null` when the table is only in the source. */
+  target: string | null;
+  same: number;
+  added: number;
+  removed: number;
+  changed: number;
+  /** Why the table is not compared: over 500,000 rows, no usable key, on one side only. */
+  skipped: string | null;
+  only_in: "source" | "target" | null;
+}
+
+export interface TableStatements {
+  table: string;
+  statements: string[];
+  /** How many of `statements`, from the first, are deletes. */
+  deletes: number;
+  warnings: string[];
+}
+
+/** The statements of the tables chosen, and all of them in the order that keeps the foreign keys. */
+export interface SchemaStatements {
+  tables: TableStatements[];
+  statements: string[];
+  /** For each of `statements`, the index in `tables` of the table it belongs to. */
+  owners: number[];
 }
 
 export interface CellChange {
@@ -3122,6 +3158,20 @@ export const api = {
   /** The rows that differ between two tables with the same key, and the statements that make the target like the source. */
   compareTableData: (sourceSession: number, source: TableRef, targetSession: number, target: TableRef, options: CompareOptions) =>
     invoke<DataDiff>("compare_table_data", { sourceSession, source, targetSession, target, options }),
+  /** Each table of the source schema against the target's, matched by name, in foreign key order. */
+  compareSchemaData: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string, options: CompareOptions) =>
+    invoke<TableSyncSummary[]>("compare_schema_data", { sourceSession, sourceSchema, targetSession, targetSchema, options }),
+  /** The statements that make the chosen tables of the target like the source's, in the order of the foreign keys. */
+  schemaDataStatements: (
+    sourceSession: number,
+    sourceSchema: string,
+    targetSession: number,
+    targetSchema: string,
+    tables: string[],
+    options: CompareOptions,
+  ) => invoke<SchemaStatements>("schema_data_statements", { sourceSession, sourceSchema, targetSession, targetSchema, tables, options }),
+  /** Runs the statements on the target in one transaction, rolled back on the first error. */
+  applyDataSync: (targetSession: number, statements: string[]) => invoke<{ done: number }>("apply_data_sync", { targetSession, statements }),
   /** Takes a snapshot of the schema's structure; nothing is stored if it is the same as the latest. */
   takeSchemaSnapshot: (sessionId: number, connectionId: string, database: string | null, schema: string, label: string | null) =>
     invoke<SnapshotTaken>("take_schema_snapshot", { sessionId, connectionId, database, schema, label }),

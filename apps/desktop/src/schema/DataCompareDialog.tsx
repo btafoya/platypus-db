@@ -3,6 +3,9 @@ import { api, type DataDiff, type RowChange, type SavedConnection, type SchemaMe
 import { workbench } from "../workbench";
 import { t } from "../i18n";
 import { commentHeader, compareTargets } from "./script";
+import { ApplySyncDialog } from "./ApplySyncDialog";
+import { DataCompareOptions } from "./DataCompareOptions";
+import { choicesProblem, compareOptions, emptyChoices, suggestMapping, type TableChoices } from "./dataSyncModel";
 
 interface Props {
   connection: SavedConnection;
@@ -21,6 +24,21 @@ const KINDS = {
   changed: () => t("Changed"),
   removed: () => t("Only in target"),
 };
+
+/** What the choices lack, as the dialog says it. */
+function problemText(problem: string): string {
+  const [kind, column = ""] = problem.split(":");
+  switch (kind) {
+    case "key":
+      return t("{column} is part of the key: it cannot be left out.", { column });
+    case "twice":
+      return t("Two columns go to {column} of the target.", { column });
+    case "missing":
+      return t("The target has no column {column}.", { column });
+    default:
+      return t("The key column {column} has no column in the target.", { column });
+  }
+}
 
 /** One sampled difference: its key and, for a changed row, each cell as `column: target → source`. */
 function Sample({ row }: { row: RowChange }) {
@@ -52,8 +70,13 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
   const [targetSchema, setTargetSchema] = useState("");
   const [tables, setTables] = useState<string[]>([]);
   const [targetTable, setTargetTable] = useState("");
-  const [filter, setFilter] = useState("");
-  const [deleteMissing, setDeleteMissing] = useState(false);
+  const [choices, setChoices] = useState<TableChoices>(emptyChoices);
+  const [sourceColumns, setSourceColumns] = useState<string[]>([]);
+  const [targetColumns, setTargetColumns] = useState<string[]>([]);
+  /** The statements the Apply dialog is open for. */
+  const [applying, setApplying] = useState<string[] | null>(null);
+  const [applied, setApplied] = useState(false);
+  const { filter, deleteMissing } = choices;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diff, setDiff] = useState<DataDiff | null>(null);
@@ -111,6 +134,31 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
     };
   }, [target.id, targetSchema]);
 
+  useEffect(() => {
+    // The columns of both tables, for the key, the mapping and what is left out.
+    let current = true;
+    setTargetColumns([]);
+    if (targetTable === "") return;
+    (async () => {
+      const source = await workbench().sideSession(connection, database);
+      const to = await workbench().sideSession(target, targetDatabase);
+      if (source === null || to === null) return;
+      const [mine, theirs] = await Promise.all([api.tableDetails(source, schema, table), api.tableDetails(to, targetSchema, targetTable)]);
+      if (!current) return;
+      const from = mine.columns.map((c) => c.name);
+      const names = theirs.columns.map((c) => c.name);
+      setSourceColumns(from);
+      setTargetColumns(names);
+      // A new pair starts from the columns that read the same; what was typed stays.
+      setChoices((c) => ({ ...c, key: [], exclude: [], mapping: suggestMapping(from, names) }));
+    })().catch((e) => current && setError(toCommandError(e).message));
+    return () => {
+      current = false;
+    };
+  }, [target.id, targetSchema, targetTable]);
+
+  const problem = choicesProblem(choices, sourceColumns, targetColumns);
+
   async function compare() {
     setBusy(true);
     setError(null);
@@ -119,7 +167,7 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
       const source = await workbench().sideSession(connection, database);
       const to = await workbench().sideSession(target, targetDatabase);
       if (source === null || to === null) return;
-      const options = { filter: filter.trim() === "" ? null : filter.trim(), delete_missing: deleteMissing };
+      const options = compareOptions(choices, sourceColumns);
       setDiff(await api.compareTableData(source, { schema, name: table }, to, { schema: targetSchema, name: targetTable }, options));
     } catch (e) {
       setError(toCommandError(e).message);
@@ -194,7 +242,7 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
             disabled={busy}
             spellCheck={false}
             onChange={(e) => {
-              setFilter(e.target.value);
+              setChoices({ ...choices, filter: e.target.value });
               setDiff(null);
             }}
           />
@@ -204,13 +252,27 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
             type="checkbox"
             checked={deleteMissing}
             disabled={busy}
+            data-field="delete-missing"
             onChange={(e) => {
-              setDeleteMissing(e.target.checked);
+              setChoices({ ...choices, deleteMissing: e.target.checked });
               setDiff(null);
             }}
           />
           <span>{t("Delete rows missing from the source")}</span>
         </label>
+        {targetTable !== "" && sourceColumns.length > 0 && (
+          <DataCompareOptions
+            choices={choices}
+            source={sourceColumns}
+            target={targetColumns}
+            disabled={busy}
+            onChange={(c) => {
+              setChoices(c);
+              setDiff(null);
+            }}
+          />
+        )}
+        {problem !== null && <div className="notice warn small" data-field="choices-problem">{problemText(problem)}</div>}
         {diff !== null && (
           <>
             <div className="small data-diff-counts">
@@ -247,15 +309,39 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
             {t("Close")}
           </button>
           {diff !== null && diff.statements.length > 0 && (
-            <button type="button" disabled={busy} onClick={() => openScript(diff)}>
-              {t("Open script")}
-            </button>
+            <>
+              <button type="button" disabled={busy} onClick={() => openScript(diff)}>
+                {t("Open script")}
+              </button>
+              <button type="button" data-field="apply" disabled={busy} onClick={() => {
+                  setApplied(false);
+                  setApplying(diff.statements);
+                }}>
+                {t("Apply to target…")}
+              </button>
+            </>
           )}
-          <button type="button" className="primary" disabled={busy || !targetTable} onClick={() => void compare()}>
+          <button type="button" className="primary" disabled={busy || !targetTable || problem !== null} onClick={() => void compare()}>
             {busy ? t("Comparing…") : t("Compare")}
           </button>
         </div>
       </div>
+      {applying !== null && (
+        <ApplySyncDialog
+          connection={target}
+          database={targetDatabase}
+          title={t("Apply to {target}", { target: `${targetSchema}.${targetTable}` })}
+          statements={applying}
+          onFinished={(outcome) => {
+            if (outcome.ok) setApplied(true);
+          }}
+          onClose={() => {
+            setApplying(null);
+            // After a run the comparison is stale: compare again to show what is left.
+            if (applied) void compare();
+          }}
+        />
+      )}
     </div>
   );
 }
