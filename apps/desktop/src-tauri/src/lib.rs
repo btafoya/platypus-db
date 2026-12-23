@@ -3,6 +3,7 @@
 mod agent;
 mod applog;
 mod commands;
+mod compare_profiles;
 mod copy;
 mod display;
 mod error;
@@ -191,6 +192,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         dir(app, false)
             .ok()
             .map(|d| d.join("transfer-profiles.json")),
+    ));
+    app.manage(compare_profiles::CompareProfiles::open(
+        dir(app, false)
+            .ok()
+            .map(|d| d.join("compare-profiles.json")),
     ));
     app.manage(saved_results::SavedResults::open(
         dir(app, false).ok().map(|d| d.join("saved-results")),
@@ -596,6 +602,10 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         commands::admin::server_parameters,
         commands::admin::server_metrics,
         commands::admin::maintain_table,
+        commands::databases::list_database_details,
+        commands::databases::database_options,
+        commands::databases::database_preview,
+        commands::databases::apply_database,
         commands::security::list_principals,
         commands::security::principal_privileges,
         commands::security::security_options,
@@ -623,6 +633,9 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         commands::profiles::save_transfer_profile,
         commands::profiles::delete_transfer_profile,
         commands::profiles::run_transfer_profile,
+        commands::compare_profiles::list_compare_profiles,
+        commands::compare_profiles::save_compare_profile,
+        commands::compare_profiles::delete_compare_profile,
         commands::querylog::query_log,
         commands::querylog::clear_query_log,
         commands::objects::object_ddl,
@@ -638,9 +651,13 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         commands::schema::apply_table_script,
         commands::schema::schema_tables,
         commands::schema::lint_schema,
-        commands::schema::compare_schemas,
+        commands::schema::compare_schema_changes,
+        commands::schema::schema_script,
         commands::schema::erd_script,
         commands::schema::compare_table_data,
+        commands::datasync::compare_schema_data,
+        commands::datasync::schema_data_statements,
+        commands::datasync::apply_data_sync,
         commands::schema::schema_changelog,
         commands::schema::flyway_file_name,
         commands::schema::migration_status,

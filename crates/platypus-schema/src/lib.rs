@@ -12,6 +12,7 @@ mod diff;
 mod lint;
 mod migrations;
 mod model;
+mod object_compare;
 mod objects;
 
 use std::fmt::Write;
@@ -33,6 +34,9 @@ pub use migrations::{
     flyway_checksum, prisma_checksum, status as migration_status,
 };
 pub use model::{SchemaTable, load_designs, read_tables, tables_of};
+pub use object_compare::{
+    ChangeKind as ObjectChangeKind, ObjectChange, SchemaChanges, compare_changes, schema_script,
+};
 pub use objects::{Event, ObjectForm, Param, Timing, create_object};
 
 /// A table as the editor shows it. Each part keeps its name in the database (`original`) so

@@ -20,6 +20,7 @@ use platypus_sql::generated::{Generated, generated_columns};
 use serde::{Deserialize, Serialize};
 
 use crate::import::rows_text;
+use crate::self_ref::{self, SelfRef};
 
 /// Most rows read from each table.
 pub const MAX_ROWS: usize = 500_000;
@@ -39,9 +40,51 @@ pub struct CompareOptions {
     /// A condition both tables are read with, e.g. `created_at >= '2026-01-01'`.
     #[serde(default)]
     pub filter: Option<String>,
+    /// The condition the target is read with, when it differs from `filter` (a mapping that
+    /// renames columns: the target's columns are named differently); `None` reads the target
+    /// with `filter`, and an empty one reads it whole.
+    #[serde(default)]
+    pub target_filter: Option<String>,
     /// Whether the rows only in the target are deleted.
     #[serde(default)]
     pub delete_missing: bool,
+    /// The columns, of the source, the rows are matched by; `None` takes the primary key or a
+    /// unique key of non-null columns. A key of the user's choosing need not be unique: the
+    /// source rows that repeat one are left out, with a warning.
+    #[serde(default)]
+    pub key: Option<Vec<String>>,
+    /// `(source column, target column)` for the columns the target names differently; the
+    /// other columns are matched by name.
+    #[serde(default)]
+    pub column_map: Option<Vec<(String, String)>>,
+    /// Source columns left out of the comparison and of the rows written.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl CompareOptions {
+    /// The condition the source is read with.
+    fn source_filter(&self) -> Option<&str> {
+        self.filter.as_deref()
+    }
+
+    /// The condition the target is read with: its own, else the source's.
+    fn target_filter(&self) -> Option<&str> {
+        self.target_filter.as_deref().or(self.filter.as_deref())
+    }
+
+    /// The target's name for the source column `name`.
+    fn target_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.column_map
+            .iter()
+            .flatten()
+            .find(|(s, _)| s == name)
+            .map_or(name, |(_, t)| t.as_str())
+    }
+
+    fn excludes(&self, name: &str) -> bool {
+        self.exclude.iter().any(|e| e == name)
+    }
 }
 
 type Row = Vec<Option<String>>;
@@ -95,11 +138,16 @@ pub struct DataDiff {
 /// How the rows of both tables are read and written: the columns compared, the key first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
+    /// The columns of the source, which name them in the differences shown.
     pub columns: Vec<String>,
+    /// What the target calls each of `columns`: the names the statements write.
+    pub target_columns: Vec<String>,
     /// How many of `columns`, from the first, are the key.
     pub key: usize,
-    /// The target's columns that take a value only with an override (identities), by index.
+    /// The columns that take a value only with an override (identities), by index.
     pub identity: Vec<usize>,
+    /// The foreign keys of the table to itself, by index: rows are written parents first.
+    pub self_refs: Vec<SelfRef>,
 }
 
 /// Compares `from` on `source` with `to` on `target`, both of `dialect`.
@@ -126,17 +174,16 @@ pub async fn compare_data(
     );
     let source_generated = source_generated.unwrap_or_default();
     let target_generated = target_generated.unwrap_or_default();
-    let generated = |name: &str, kind: Generated| {
-        source_generated
-            .iter()
-            .chain(&target_generated)
-            .any(|g| g.name == name && g.generated == kind)
+    let computed = |source_name: &str, target_name: &str| {
+        let is = |list: &[platypus_sql::generated::GeneratedColumn], name: &str| {
+            list.iter()
+                .any(|g| g.name == name && g.generated == Generated::Computed)
+        };
+        is(&source_generated, source_name) || is(&target_generated, target_name)
     };
-    let (layout, mut warnings) = layout(&source_details, &target_details, |c| {
-        generated(c, Generated::Computed)
-    })?;
+    let (layout, mut warnings) = layout(&source_details, &target_details, computed, options)?;
     let identity = layout
-        .columns
+        .target_columns
         .iter()
         .enumerate()
         .filter(|(_, c)| {
@@ -146,11 +193,37 @@ pub async fn compare_data(
         })
         .map(|(i, _)| i)
         .collect();
-    let layout = Layout { identity, ..layout };
-    let ((source_rows, source_kinds), (target_rows, target_kinds)) = futures::try_join!(
-        read(source, dialect, from, &layout, options),
-        read(target, dialect, to, &layout, options)
+    let (self_refs, unordered) = self_references(&target_details, to, &layout.target_columns);
+    let layout = Layout {
+        identity,
+        self_refs,
+        ..layout
+    };
+    let ((mut source_rows, source_kinds), (target_rows, target_kinds)) = futures::try_join!(
+        read(
+            source,
+            dialect,
+            from,
+            (&layout.columns, layout.key),
+            options.source_filter()
+        ),
+        read(
+            target,
+            dialect,
+            to,
+            (&layout.target_columns, layout.key),
+            options.target_filter()
+        )
     )?;
+    if options.key.is_some() {
+        let repeated = drop_repeated_keys(&mut source_rows, layout.key);
+        if repeated > 0 {
+            warnings.push(format!(
+                "{repeated} source rows repeat the key of an earlier row: the key does not tell \
+                 rows apart, and only the first row of each is compared."
+            ));
+        }
+    }
     if let Some(key) = duplicate_key(&target_rows, layout.key) {
         let shown: Vec<&str> = key.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect();
         return Err(Error::Other(format!(
@@ -171,34 +244,90 @@ pub async fn compare_data(
     )
     .map_err(|e| Error::Other(e.to_string()))?;
     warnings.append(&mut diff.warnings);
+    if unordered && !diff.statements.is_empty() {
+        warnings.push(
+            "The table refers to itself through a key the rows cannot be ordered by: its rows \
+             are written in key order, so a row that refers to one written after it can fail; \
+             fix the order by hand if it does."
+                .to_owned(),
+        );
+    }
     diff.warnings = warnings;
     Ok(diff)
 }
 
-/// The key and the columns compared: the source's primary key (or a unique key of non-null
-/// columns), which the target must have, and the other columns of both tables that the
-/// database does not compute. The warnings name the columns left out.
+/// The foreign keys of `details` to the table itself, as the indexes of their columns in
+/// `columns` (the target's names), and whether one cannot be used to order rows (it has
+/// several columns, or a column that is not compared).
+fn self_references(
+    details: &TableDetails,
+    table: &TableRef,
+    columns: &[String],
+) -> (Vec<SelfRef>, bool) {
+    let index = |name: &String| columns.iter().position(|c| c == name);
+    let mut refs = Vec::new();
+    let mut unordered = false;
+    for fk in details.foreign_keys.iter().filter(|fk| {
+        fk.ref_table == table.name && (fk.ref_schema.is_empty() || fk.ref_schema == table.schema)
+    }) {
+        match (fk.columns.as_slice(), fk.ref_columns.as_slice()) {
+            ([c], [p]) => match (index(c), index(p)) {
+                (Some(c), Some(p)) => refs.push((c, p)),
+                _ => unordered = true,
+            },
+            _ => unordered = true,
+        }
+    }
+    (refs, unordered)
+}
+
+/// The key and the columns compared: the key `options` chooses or else the source's primary
+/// key (or a unique key of non-null columns), which the target must have, and the other
+/// columns of both tables that the database does not compute and `options` does not leave
+/// out. The warnings name the columns left out.
 ///
 /// # Errors
 ///
-/// When the source has no such key, or the target lacks one of its columns.
+/// When there is no key, the key or the mapping names a column that is missing, or the key
+/// is left out.
 pub fn layout(
     source: &TableDetails,
     target: &TableDetails,
-    computed: impl Fn(&str) -> bool,
+    computed: impl Fn(&str, &str) -> bool,
+    options: &CompareOptions,
 ) -> Result<(Layout, Vec<String>)> {
-    let key = key_of(source).ok_or_else(|| {
-        Error::Other(
-            "The source table has no primary key nor a unique key of non-null columns to match \
-             rows by."
-                .to_owned(),
-        )
-    })?;
-    let in_target = |name: &str| target.columns.iter().any(|c| c.name == name);
-    if let Some(missing) = key.iter().find(|k| !in_target(k)) {
-        return Err(Error::Other(format!(
-            "The target table has no column {missing}, of the key the rows are matched by."
-        )));
+    let key = match options.key.as_deref().filter(|k| !k.is_empty()) {
+        Some(chosen) => chosen.to_vec(),
+        None => key_of(source).ok_or_else(|| {
+            Error::Other(
+                "The source table has no primary key nor a unique key of non-null columns to \
+                 match rows by."
+                    .to_owned(),
+            )
+        })?,
+    };
+    let in_source = |name: &str| source.columns.iter().any(|c| c.name == name);
+    let in_target = |name: &str| {
+        let name = options.target_name(name);
+        target.columns.iter().any(|c| c.name == name)
+    };
+    for k in &key {
+        if !in_source(k) {
+            return Err(Error::Other(format!(
+                "The source table has no column {k}, of the key the rows are matched by."
+            )));
+        }
+        if options.excludes(k) {
+            return Err(Error::Other(format!(
+                "The column {k} is part of the key: it cannot be left out."
+            )));
+        }
+        if !in_target(k) {
+            return Err(Error::Other(format!(
+                "The target table has no column {}, of the key the rows are matched by.",
+                options.target_name(k)
+            )));
+        }
     }
     let mut warnings = Vec::new();
     let mut columns = key.clone();
@@ -206,12 +335,17 @@ pub fn layout(
         if key.contains(&c.name) {
             continue;
         }
-        if !in_target(&c.name) {
+        if options.excludes(&c.name) {
+            warnings.push(format!(
+                "The column {} is left out: inserted rows take the target's default for it.",
+                c.name
+            ));
+        } else if !in_target(&c.name) {
             warnings.push(format!(
                 "The column {} is only in the source: it is not compared.",
                 c.name
             ));
-        } else if computed(&c.name) {
+        } else if computed(&c.name, options.target_name(&c.name)) {
             warnings.push(format!(
                 "The column {} is computed by the database: it is not compared.",
                 c.name
@@ -220,8 +354,27 @@ pub fn layout(
             columns.push(c.name.clone());
         }
     }
+    let target_columns: Vec<String> = columns
+        .iter()
+        .map(|c| options.target_name(c).to_owned())
+        .collect();
+    if let Some(twice) = target_columns
+        .iter()
+        .enumerate()
+        .find(|(i, c)| target_columns[..*i].contains(c))
+    {
+        return Err(Error::Other(format!(
+            "Two source columns are matched with the target column {}.",
+            twice.1
+        )));
+    }
     for c in &target.columns {
-        if !source.columns.iter().any(|s| s.name == c.name) {
+        let covered = target_columns.contains(&c.name)
+            || source
+                .columns
+                .iter()
+                .any(|s| options.target_name(&s.name) == c.name);
+        if !covered {
             warnings.push(format!(
                 "The column {} is only in the target: it is left as it is.",
                 c.name
@@ -232,7 +385,9 @@ pub fn layout(
         Layout {
             key: key.len(),
             columns,
+            target_columns,
             identity: Vec::new(),
+            self_refs: Vec::new(),
         },
         warnings,
     ))
@@ -279,20 +434,25 @@ fn key_of(details: &TableDetails) -> Option<Vec<String>> {
         .cloned()
 }
 
-/// The rows of `table`, its columns in the order of `layout`, sorted by the key, and how
+/// ` WHERE <filter>`, or nothing for no filter or a blank one.
+fn where_clause(filter: Option<&str>) -> String {
+    filter
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(|f| format!(" WHERE {f}"))
+        .unwrap_or_default()
+}
+
+/// The rows of `table`, its `columns` as given, sorted by the key, and how
 /// their values are written (`None` without rows).
 async fn read(
     conn: &dyn Connection,
     dialect: Dialect,
     table: &TableRef,
-    layout: &Layout,
-    options: &CompareOptions,
+    (columns, key): (&[String], usize),
+    filter: Option<&str>,
 ) -> Result<(Vec<Row>, Option<Vec<ValueKind>>)> {
-    let quoted: Vec<_> = layout
-        .columns
-        .iter()
-        .map(|c| dialect.quote_ident(c))
-        .collect();
+    let quoted: Vec<_> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
     // PostgreSQL writes every value as its own text, which it reads back as the column's
     // type: arrays, ranges, money and the rest included (as the SQL dump does).
     let select: Vec<String> = if dialect == Dialect::Postgres {
@@ -300,20 +460,14 @@ async fn read(
     } else {
         quoted.iter().map(ToString::to_string).collect()
     };
-    let filter = options
-        .filter
-        .as_deref()
-        .map(str::trim)
-        .filter(|f| !f.is_empty())
-        .map(|f| format!(" WHERE {f}"))
-        .unwrap_or_default();
+    let filter = where_clause(filter);
     let sql = format!(
         // A PostgreSQL table's rows with those of its partitions and children, as a query
         // reads them: a partitioned table holds none of its own.
         "SELECT {} FROM {}{filter} ORDER BY {}",
         select.join(", "),
         dialect.qualified(Some(&table.schema), &table.name),
-        quoted[..layout.key].join(", ")
+        quoted[..key].join(", ")
     );
     let ExecResult::Rows(mut stream) = conn.execute(&sql, &ExecOptions::default()).await? else {
         return Ok((Vec::new(), None));
@@ -349,6 +503,15 @@ async fn read(
     Ok((rows, kinds))
 }
 
+/// Removes the rows that repeat the key (their `key` first columns) of an earlier row; how
+/// many.
+fn drop_repeated_keys(rows: &mut Vec<Row>, key: usize) -> usize {
+    let before = rows.len();
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    rows.retain(|r| seen.insert(r[..key].to_vec()));
+    before - rows.len()
+}
+
 /// The first key of the `key` first columns that two of `rows` share: the target is matched
 /// by the source's key, which it may not have as a key of its own.
 fn duplicate_key(rows: &[Row], key: usize) -> Option<Row> {
@@ -375,7 +538,7 @@ pub fn diff(
     delete_missing: bool,
 ) -> std::result::Result<DataDiff, dml::InvalidValue> {
     let columns: Vec<Column<'_>> = layout
-        .columns
+        .target_columns
         .iter()
         .enumerate()
         .map(|(i, name)| Column {
@@ -391,7 +554,7 @@ pub fn diff(
         columns: layout.columns.clone(),
         ..DataDiff::default()
     };
-    let mut added = Vec::new();
+    let mut added: Vec<Row> = Vec::new();
     let mut updates = Vec::new();
     let mut identity_changed = false;
     for row in source {
@@ -430,24 +593,90 @@ pub fn diff(
         }
     }
     // The rows only in the target, in key order as read.
-    let mut removed: Vec<Row> = targets.into_keys().collect();
+    let mut removed: Vec<Row> = targets.into_values().collect();
     removed.sort();
-    remove(&mut out, dialect, table, &columns, &removed, delete_missing)?;
-    for (row, set) in &updates {
-        let values: Vec<(usize, Value<'_>)> =
-            set.iter().map(|&i| (i, value(row[i].as_ref()))).collect();
-        let key: Vec<(usize, Option<&str>)> =
-            (0..layout.key).map(|i| (i, row[i].as_deref())).collect();
-        out.statements
-            .push(dml::update(dialect, table, &columns, &values, &key)?);
+    // The order and the cycle check only matter when the rows are deleted.
+    let (delete_order, mut cycle) = if delete_missing {
+        deletion_order(&removed, &layout.self_refs)
+    } else {
+        (Vec::new(), false)
+    };
+    let keys = |rows: &[Row]| -> Vec<Row> { rows.iter().map(key_of).collect() };
+    let delete_sql = remove(
+        &mut out,
+        dialect,
+        table,
+        &columns,
+        (&keys(&removed), &keys(&delete_order)),
+        delete_missing,
+    )?;
+    if !layout.self_refs.is_empty() {
+        let (ordered, c) = self_ref::sorted(added, &layout.self_refs);
+        added = ordered;
+        cycle |= c;
+    }
+    let repoints = repoints_to_added(&updates, &added, &layout.self_refs);
+    let update_sql = update_statements(dialect, table, &columns, layout.key, &updates)?;
+    out.warnings.extend(write_warnings(cycle, identity_changed));
+    let insert_sql = insert_statements(dialect, table, &columns, layout, &added)?;
+    if repoints {
+        out.statements.extend(insert_sql);
+        out.statements.extend(update_sql);
+    } else {
+        out.statements.extend(update_sql);
+        out.statements.extend(insert_sql);
+    }
+    // The deletes go last: a surviving child may still point at a deleted row until an update
+    // repoints it.
+    out.statements.extend(delete_sql);
+    Ok(out)
+}
+
+fn write_warnings(cycle: bool, identity_changed: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if cycle {
+        warnings.push(
+            "Rows of the table refer to each other in a cycle: they are written in key order, \
+             so the foreign key can fail unless the constraint is deferred."
+                .to_owned(),
+        );
     }
     if identity_changed {
-        out.warnings.push(
+        warnings.push(
             "Rows whose only difference is in an identity column are not updated: the \
              database does not change those."
                 .to_owned(),
         );
     }
+    warnings
+}
+
+fn update_statements(
+    dialect: Dialect,
+    table: &str,
+    columns: &[Column<'_>],
+    key_len: usize,
+    updates: &[(Row, Vec<usize>)],
+) -> std::result::Result<Vec<String>, dml::InvalidValue> {
+    updates
+        .iter()
+        .map(|(row, set)| {
+            let values: Vec<(usize, Value<'_>)> =
+                set.iter().map(|&i| (i, value(row[i].as_ref()))).collect();
+            let key: Vec<(usize, Option<&str>)> =
+                (0..key_len).map(|i| (i, row[i].as_deref())).collect();
+            dml::update(dialect, table, columns, &values, &key)
+        })
+        .collect()
+}
+
+fn insert_statements(
+    dialect: Dialect,
+    table: &str,
+    columns: &[Column<'_>],
+    layout: &Layout,
+    added: &[Row],
+) -> std::result::Result<Vec<String>, dml::InvalidValue> {
     let inserts: Vec<Vec<(usize, Value<'_>)>> = added
         .iter()
         .map(|row| {
@@ -457,31 +686,49 @@ pub fn diff(
                 .collect()
         })
         .collect();
-    out.statements.extend(dml::restore_inserts(
-        dialect,
-        table,
-        &columns,
-        &inserts,
-        &layout.identity,
-    )?);
-    Ok(out)
+    dml::restore_inserts(dialect, table, columns, &inserts, &layout.identity)
 }
 
-/// Counts the rows only in the target (their `keys`) and deletes them if asked.
+/// `removed` in the order they can be deleted (children first), and whether they refer to each
+/// other in a cycle.
+fn deletion_order(removed: &[Row], refs: &[SelfRef]) -> (Vec<Row>, bool) {
+    if refs.is_empty() {
+        return (removed.to_vec(), false);
+    }
+    let (mut ordered, cycle) = self_ref::sorted(removed.to_vec(), refs);
+    ordered.reverse();
+    (ordered, cycle)
+}
+
+/// Whether an update points a row, through one of `refs`, at a row that is inserted.
+fn repoints_to_added(updates: &[(Row, Vec<usize>)], added: &[Row], refs: &[SelfRef]) -> bool {
+    updates.iter().any(|(row, set)| {
+        refs.iter().any(|&(child, parent)| {
+            set.contains(&child)
+                && row[child]
+                    .as_deref()
+                    .is_some_and(|v| added.iter().any(|a| a[parent].as_deref() == Some(v)))
+        })
+    })
+}
+
+/// Counts the rows only in the target (their `keys`) and returns the statements that delete them
+/// if asked.
 fn remove(
     out: &mut DataDiff,
     dialect: Dialect,
     table: &str,
     columns: &[Column<'_>],
-    keys: &[Row],
+    (keys, delete_order): (&[Row], &[Row]),
     delete_missing: bool,
-) -> std::result::Result<(), dml::InvalidValue> {
+) -> std::result::Result<Vec<String>, dml::InvalidValue> {
     out.removed = keys.len() as u64;
+    let mut statements = Vec::new();
     for key in keys {
         sample(out, Change::Removed, key.clone(), Vec::new());
     }
     if delete_missing {
-        let keys: Vec<Vec<(usize, Option<&str>)>> = keys
+        let keys: Vec<Vec<(usize, Option<&str>)>> = delete_order
             .iter()
             .map(|k| {
                 k.iter()
@@ -491,13 +738,13 @@ fn remove(
             })
             .collect();
         for s in dml::deletes(dialect, table, columns, &keys)? {
-            out.statements.push(s.sql);
+            statements.push(s.sql);
         }
     } else if !keys.is_empty() {
         out.warnings
             .push(format!("{} rows only in the target are kept.", keys.len()));
     }
-    Ok(())
+    Ok(statements)
 }
 
 fn value(v: Option<&String>) -> Value<'_> {
@@ -521,10 +768,13 @@ mod tests {
     }
 
     fn layout(columns: &[&str], key: usize) -> Layout {
+        let columns: Vec<String> = columns.iter().map(|c| (*c).to_owned()).collect();
         Layout {
-            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            target_columns: columns.clone(),
+            columns,
             key,
             identity: Vec::new(),
+            self_refs: Vec::new(),
         }
     }
 
@@ -543,6 +793,29 @@ mod tests {
     }
 
     const KINDS: [ValueKind; 3] = [ValueKind::Integer, ValueKind::Text, ValueKind::Integer];
+
+    #[test]
+    fn the_target_has_its_own_filter_when_given() {
+        let both = CompareOptions {
+            filter: Some("a > 1".to_owned()),
+            ..CompareOptions::default()
+        };
+        assert_eq!(both.source_filter(), Some("a > 1"));
+        assert_eq!(both.target_filter(), Some("a > 1"));
+        let own = CompareOptions {
+            target_filter: Some("b > 1".to_owned()),
+            ..both.clone()
+        };
+        assert_eq!(own.source_filter(), Some("a > 1"));
+        assert_eq!(own.target_filter(), Some("b > 1"));
+        // An empty one reads the target whole.
+        let none = CompareOptions {
+            target_filter: Some(String::new()),
+            ..both
+        };
+        assert_eq!(where_clause(none.target_filter()), "");
+        assert_eq!(where_clause(Some(" x = 1 ")), " WHERE x = 1");
+    }
 
     #[test]
     fn inserts_updates_and_deletes_to_make_the_target_like_the_source() {
@@ -569,9 +842,9 @@ mod tests {
         assert_eq!(
             d.statements,
             [
-                "DELETE FROM \"t\" WHERE id = 4",
                 "UPDATE \"t\" SET name = 'b' WHERE id = 2",
                 "INSERT INTO \"t\" (id, name, n) VALUES (3, 'c', NULL)",
+                "DELETE FROM \"t\" WHERE id = 4",
             ]
         );
         assert_eq!(
@@ -594,6 +867,179 @@ mod tests {
             }]
         );
         assert_eq!(d.warnings, Vec::<String>::new());
+    }
+
+    fn tree(self_refs: Vec<SelfRef>) -> Layout {
+        Layout {
+            self_refs,
+            ..layout(&["id", "parent"], 1)
+        }
+    }
+
+    const TREE_KINDS: [ValueKind; 2] = [ValueKind::Integer, ValueKind::Integer];
+
+    #[test]
+    fn rows_of_a_table_referring_to_itself_are_inserted_parents_first() {
+        let source = vec![
+            row(&[Some("5"), Some("9")]),
+            row(&[Some("9"), None]),
+            row(&[Some("12"), Some("5")]),
+        ];
+        let d = diff(
+            Dialect::Postgres,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (source.clone(), Vec::new()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            d.statements,
+            ["INSERT INTO t (id, parent) VALUES (9, NULL), (5, 9), (12, 5)"]
+        );
+        assert_eq!(d.warnings, Vec::<String>::new());
+        // Without the foreign key the rows stay in key order.
+        let d = diff(
+            Dialect::Postgres,
+            "t",
+            &tree(Vec::new()),
+            &TREE_KINDS,
+            (source, Vec::new()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            d.statements,
+            ["INSERT INTO t (id, parent) VALUES (5, 9), (9, NULL), (12, 5)"]
+        );
+    }
+
+    #[test]
+    fn rows_of_a_subtree_are_deleted_children_first() {
+        let target = vec![
+            row(&[Some("1"), None]),
+            row(&[Some("2"), Some("1")]),
+            row(&[Some("3"), Some("2")]),
+            row(&[Some("4"), None]),
+        ];
+        let d = diff(
+            Dialect::Sqlite,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (vec![row(&[Some("4"), None])], target),
+            true,
+        )
+        .unwrap();
+        assert_eq!(d.removed, 3);
+        assert_eq!(d.statements, ["DELETE FROM t WHERE id IN (3, 2, 1)"]);
+    }
+
+    #[test]
+    fn deletes_run_after_the_update_that_repoints_a_surviving_child() {
+        // Target: 3 is a root and 7 is its child. Source drops 3 and makes 7 a root.
+        let d = diff(
+            Dialect::Postgres,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (
+                vec![row(&[Some("7"), None])],
+                vec![row(&[Some("3"), None]), row(&[Some("7"), Some("3")])],
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            d.statements,
+            [
+                "UPDATE t SET parent = NULL WHERE id = 7",
+                "DELETE FROM t WHERE id = 3"
+            ]
+        );
+        assert_eq!(d.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn no_cycle_warning_for_target_rows_that_are_kept() {
+        // The rows only in the target refer to each other, but they are not deleted.
+        let d = diff(
+            Dialect::Postgres,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (
+                Vec::new(),
+                vec![row(&[Some("1"), Some("2")]), row(&[Some("2"), Some("1")])],
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(
+            d.warnings.iter().all(|w| !w.contains("cycle")),
+            "{:?}",
+            d.warnings
+        );
+        // Asked to delete, the cycle is reported.
+        let d = diff(
+            Dialect::Postgres,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (
+                Vec::new(),
+                vec![row(&[Some("1"), Some("2")]), row(&[Some("2"), Some("1")])],
+            ),
+            true,
+        )
+        .unwrap();
+        assert!(
+            d.warnings.iter().any(|w| w.contains("cycle")),
+            "{:?}",
+            d.warnings
+        );
+    }
+
+    #[test]
+    fn an_update_pointing_at_an_inserted_row_runs_after_the_insert() {
+        let d = diff(
+            Dialect::Sqlite,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (
+                vec![row(&[Some("1"), Some("8")]), row(&[Some("8"), None])],
+                vec![row(&[Some("1"), None])],
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            d.statements,
+            [
+                "INSERT INTO t (id, parent) VALUES (8, NULL)",
+                "UPDATE t SET parent = 8 WHERE id = 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_referring_to_each_other_in_a_cycle_are_warned_about() {
+        let d = diff(
+            Dialect::Sqlite,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (
+                vec![row(&[Some("1"), Some("2")]), row(&[Some("2"), Some("1")])],
+                Vec::new(),
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(d.statements.len(), 1);
+        assert!(d.warnings[0].contains("cycle"), "{:?}", d.warnings);
     }
 
     #[test]
@@ -749,7 +1195,13 @@ mod tests {
             ],
             ..TableDetails::default()
         };
-        let (l, warnings) = super::layout(&source, &target, |c| c == "total").unwrap();
+        let (l, warnings) = super::layout(
+            &source,
+            &target,
+            |c, _| c == "total",
+            &CompareOptions::default(),
+        )
+        .unwrap();
         assert_eq!(l.columns, ["id", "name"]);
         assert_eq!(l.key, 1);
         assert_eq!(warnings.len(), 3, "{warnings:?}");
@@ -757,8 +1209,158 @@ mod tests {
             columns: vec![column("code", false, false)],
             ..TableDetails::default()
         };
-        assert!(super::layout(&keyless, &target, |_| false).is_err());
+        let plain = CompareOptions::default();
+        assert!(super::layout(&keyless, &target, |_, _| false, &plain).is_err());
         // The target lacks the source's key.
-        assert!(super::layout(&source, &keyless, |_| false).is_err());
+        assert!(super::layout(&source, &keyless, |_, _| false, &plain).is_err());
+    }
+
+    fn table(columns: &[(&str, bool)]) -> TableDetails {
+        TableDetails {
+            columns: columns.iter().map(|(n, pk)| column(n, !pk, *pk)).collect(),
+            ..TableDetails::default()
+        }
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_chosen_key_and_a_mapping_name_the_target_columns() {
+        let source = table(&[
+            ("id", true),
+            ("code", false),
+            ("name", false),
+            ("note", false),
+        ]);
+        let target = table(&[
+            ("id", true),
+            ("code", false),
+            ("title", false),
+            ("extra", false),
+        ]);
+        let options = CompareOptions {
+            key: Some(vec!["code".to_owned()]),
+            column_map: Some(map(&[("name", "title")])),
+            exclude: vec!["note".to_owned()],
+            ..CompareOptions::default()
+        };
+        let (l, warnings) = super::layout(&source, &target, |_, _| false, &options).unwrap();
+        assert_eq!(l.columns, ["code", "id", "name"]);
+        assert_eq!(l.target_columns, ["code", "id", "title"]);
+        assert_eq!(l.key, 1);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("note"), "{warnings:?}");
+        assert!(warnings[1].contains("extra"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_mapped_key_is_looked_up_by_its_target_name() {
+        let source = table(&[("id", true), ("name", false)]);
+        let target = table(&[("ident", true), ("name", false)]);
+        let options = CompareOptions {
+            column_map: Some(map(&[("id", "ident")])),
+            ..CompareOptions::default()
+        };
+        let (l, _) = super::layout(&source, &target, |_, _| false, &options).unwrap();
+        assert_eq!(
+            (l.columns, l.target_columns),
+            (
+                vec!["id".to_owned(), "name".to_owned()],
+                vec!["ident".to_owned(), "name".to_owned()]
+            )
+        );
+        // Without the mapping the target lacks the key.
+        assert!(super::layout(&source, &target, |_, _| false, &CompareOptions::default()).is_err());
+    }
+
+    #[test]
+    fn a_bad_key_or_mapping_is_an_error() {
+        let source = table(&[("id", true), ("a", false), ("b", false)]);
+        let target = table(&[("id", true), ("a", false), ("b", false)]);
+        let with =
+            |options: CompareOptions| super::layout(&source, &target, |_, _| false, &options);
+        let key = |k: &str| Some(vec![k.to_owned()]);
+        let missing = with(CompareOptions {
+            key: key("nope"),
+            ..CompareOptions::default()
+        });
+        assert!(missing.unwrap_err().to_string().contains("nope"));
+        let left_out = with(CompareOptions {
+            exclude: vec!["id".to_owned()],
+            ..CompareOptions::default()
+        });
+        assert!(
+            left_out
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be left out")
+        );
+        let twice = with(CompareOptions {
+            column_map: Some(map(&[("a", "b")])),
+            ..CompareOptions::default()
+        });
+        assert!(
+            twice
+                .unwrap_err()
+                .to_string()
+                .contains("Two source columns")
+        );
+        // A key the target does not have.
+        let lacking = super::layout(
+            &source,
+            &table(&[("id", true)]),
+            |_, _| false,
+            &CompareOptions {
+                key: key("a"),
+                ..CompareOptions::default()
+            },
+        );
+        assert!(lacking.unwrap_err().to_string().contains("target"));
+    }
+
+    #[test]
+    fn statements_use_the_target_names() {
+        let mut l = layout(&["code", "name"], 1);
+        l.target_columns = vec!["cod".to_owned(), "title".to_owned()];
+        let d = diff(
+            Dialect::Sqlite,
+            "\"t\"",
+            &l,
+            &[ValueKind::Text, ValueKind::Text],
+            (
+                vec![row(&[Some("a"), Some("x")]), row(&[Some("b"), Some("y")])],
+                vec![row(&[Some("a"), Some("old")]), row(&[Some("c"), Some("z")])],
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            d.statements,
+            [
+                "UPDATE \"t\" SET title = 'x' WHERE cod = 'a'",
+                "INSERT INTO \"t\" (cod, title) VALUES ('b', 'y')",
+                "DELETE FROM \"t\" WHERE cod = 'c'",
+            ]
+        );
+        // The differences are shown with the source's names.
+        assert_eq!(d.key, ["code"]);
+        assert_eq!(d.samples[0].cells[0].column, "name");
+    }
+
+    #[test]
+    fn rows_repeating_a_key_are_dropped_and_counted() {
+        let mut rows = vec![
+            row(&[Some("A"), Some("1")]),
+            row(&[Some("B"), Some("1")]),
+            row(&[Some("A"), Some("2")]),
+        ];
+        assert_eq!(drop_repeated_keys(&mut rows, 1), 1);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], row(&[Some("A"), Some("1")]));
     }
 }

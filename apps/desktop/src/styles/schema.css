@@ -366,3 +366,251 @@
 .erd-bg {
   cursor: grab;
 }
+
+/* Compare with…: the differences to tick, their definitions and the script of the ticked ones. */
+
+.modal.schema-compare.result {
+  width: min(1240px, calc(100vw - 32px));
+  gap: var(--space-8);
+}
+
+.compare-summary {
+  display: flex;
+  gap: var(--space-8);
+  align-items: center;
+}
+
+.compare-body {
+  display: grid;
+  grid-template-columns: minmax(240px, 300px) minmax(0, 1fr);
+  gap: var(--space-12);
+  height: min(560px, calc(100vh - 340px));
+  min-height: 320px;
+}
+
+.compare-side,
+.compare-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-height: 0;
+  min-width: 0;
+}
+
+.compare-tools {
+  display: flex;
+  gap: var(--space-8);
+}
+
+.compare-groups,
+.compare-groups ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.compare-groups {
+  flex: 1;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.compare-group-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-4) var(--space-8);
+  font-weight: 600;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-input);
+  position: sticky;
+  top: 0;
+}
+
+.compare-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-2) var(--space-8) var(--space-2) var(--space-16);
+  cursor: pointer;
+  min-height: var(--control-md);
+}
+
+.compare-row:hover {
+  background: var(--hover);
+}
+
+.compare-row.active {
+  background: var(--selection-bg);
+  color: var(--selection-fg);
+}
+
+.compare-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compare-badge {
+  font-size: var(--text-xs);
+  padding: 0 var(--space-6);
+  border-radius: var(--radius);
+  white-space: nowrap;
+}
+
+.compare-badge.new {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.compare-badge.changed {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.compare-badge.gone {
+  background: var(--error-bg);
+  color: var(--error);
+}
+
+.compare-empty {
+  padding: var(--space-8);
+}
+
+.compare-defs {
+  flex: 3;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.compare-defs-grid {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) minmax(max-content, 1fr);
+}
+
+.compare-defs-head {
+  position: sticky;
+  top: 0;
+  padding: var(--space-4) var(--space-8);
+  font-family: var(--font-ui);
+  font-weight: 600;
+  background: var(--bg-input);
+  border-bottom: 1px solid var(--border);
+}
+
+.compare-defs-note {
+  padding: var(--space-4) var(--space-8);
+  font-family: var(--font-ui);
+  color: var(--fg-muted);
+  font-style: italic;
+}
+
+.compare-defs-note.right {
+  grid-column: 2;
+}
+
+.compare-defs-note.span {
+  grid-column: 1 / -1;
+}
+
+.compare-line {
+  white-space: pre;
+  padding: 0 var(--space-8);
+  min-height: 1.45em;
+}
+
+.compare-line.right {
+  border-left: 1px solid var(--border);
+}
+
+.compare-line.del.left,
+.compare-line.mod.left {
+  background: var(--error-bg);
+}
+
+.compare-line.add.right,
+.compare-line.mod.right {
+  background: var(--ok-bg);
+}
+
+.compare-preview {
+  flex: 2;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-4) var(--space-8);
+}
+
+.compare-sql {
+  margin: 0;
+  white-space: pre;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.compare-warnings {
+  margin: 0;
+  padding-left: var(--space-20);
+  max-height: 96px;
+  overflow: auto;
+  color: var(--warn);
+}
+
+.compare-error,
+.compare-confirm {
+  white-space: pre-wrap;
+  max-height: 160px;
+  overflow: auto;
+}
+
+.compare-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+/* Data synchronization: the options of a table comparison and the dialogs that apply it. */
+.modal.schema-data-sync,
+.modal.apply-sync {
+  width: min(860px, calc(100vw - 32px));
+}
+
+.data-compare-options fieldset {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  margin: 0 0 var(--space-8);
+}
+
+.data-compare-options .row.wrap {
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.data-sync-tables {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.data-sync-tables th,
+.data-sync-tables td {
+  padding: 2px var(--space-8);
+  text-align: left;
+}
+
+.schema-data-sync .sync-preview {
+  max-height: 30vh;
+  overflow: auto;
+  margin: 0;
+  padding: var(--space-8);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  white-space: pre-wrap;
+}

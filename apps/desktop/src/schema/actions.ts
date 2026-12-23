@@ -5,6 +5,7 @@ import { msg } from "../i18n";
 import { workbench } from "../workbench";
 import { CompareDialog } from "./CompareDialog";
 import { DataCompareDialog } from "./DataCompareDialog";
+import { SchemaDataSyncDialog } from "./SchemaDataSyncDialog";
 import { LintDialog } from "./LintDialog";
 import { type ObjectFormKind, ObjectFormDialog } from "./ObjectFormDialog";
 import { MigrationsDialog } from "./MigrationsDialog";
@@ -29,6 +30,17 @@ registerAction({
   when: ({ connection }) => !isNoSql(connection.driver),
   run: ({ connection, database, schema }) =>
     workbench().openDialog((close) => createElement(CompareDialog, { connection, database, schema: schema.name, onClose: close })),
+});
+
+registerAction({
+  id: "schema.sync_data",
+  scope: "navigator.schema",
+  title: "Sync data with…",
+  group: "open",
+  order: 37.5,
+  when: ({ connection }) => !isNoSql(connection.driver),
+  run: ({ connection, database, schema }) =>
+    workbench().openDialog((close) => createElement(SchemaDataSyncDialog, { connection, database, schema: schema.name, onClose: close })),
 });
 
 /** The drivers whose dialect `platypus_schema::create_object` writes (SQLite's includes libSQL). */

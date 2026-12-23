@@ -309,6 +309,8 @@ export interface Capabilities {
   server_metrics: boolean;
   /** Routines can be debugged step by step (PL/pgSQL), where the server has the debugger. */
   debugger: boolean;
+  /** The databases of the server can be listed with their attributes and created, altered and dropped. */
+  database_admin: boolean;
 }
 
 /** Whether a database can debug routines now; see `platypus_core::DebugAvailability`. */
@@ -555,7 +557,8 @@ export type ScheduleTask =
   | { kind: "export"; sql: string; format: ScheduleExportFormat }
   | { kind: "backup"; format: BackupFormat; schema?: string | null }
   | { kind: "profile"; profile_id: string }
-  | { kind: "snapshot"; schema: string };
+  | { kind: "snapshot"; schema: string }
+  | { kind: "compare"; compare_id: string };
 
 /** How often a task runs; days of the week are 1 (Monday) to 7. */
 export type ScheduleRepeat = { every: "hour" } | { every: "day" } | { every: "week"; days: number[] } | { every: "month"; day: number };
@@ -753,6 +756,55 @@ export type SecurityChange =
       cascade: boolean;
     }
   | { change: "membership"; action: "grant" | "revoke"; role: string; members: Grantee[]; admin_option: boolean };
+
+/** One database of the server, as the manager lists it; see `platypus_core::DatabaseInfo`. */
+export interface DatabaseInfo {
+  name: string;
+  owner?: string | null;
+  encoding?: string | null;
+  collation?: string | null;
+  size_bytes?: number | null;
+  connections?: number | null;
+  connection_limit?: number | null;
+  comment?: string | null;
+  /** A database the server needs: listed, never dropped. */
+  system: boolean;
+  /** The one the session is connected to: it cannot be dropped from itself. */
+  current: boolean;
+}
+
+/** A database to create or alter; see `platypus_core::DatabaseSpec`. */
+export interface DatabaseSpec {
+  name: string;
+  owner?: string | null;
+  encoding?: string | null;
+  collation?: string | null;
+  template?: string | null;
+  /** `-1` removes the limit. */
+  connection_limit?: number | null;
+  comment?: string | null;
+  rename_to?: string | null;
+}
+
+/** A change to the databases of a server; see `platypus_core::DatabaseChange`. */
+export type DatabaseChange =
+  | { change: "create"; spec: DatabaseSpec }
+  | { change: "alter"; spec: DatabaseSpec }
+  | { change: "drop"; name: string; force: boolean };
+
+/** What the form of a database takes on this server. */
+export interface DatabaseOptions {
+  owner: boolean;
+  encoding: boolean;
+  collation: boolean;
+  template: boolean;
+  connection_limit: boolean;
+  comment: boolean;
+  rename: boolean;
+  force_drop: boolean;
+  /** A database can be created as a copy of another. */
+  copy: boolean;
+}
 
 /** What the form of a database offers: its attributes, and the privileges on each kind of
  *  object (a kind with none cannot be granted on). */
@@ -1336,11 +1388,49 @@ interface TableRef {
   name: string;
 }
 
-interface CompareOptions {
+export interface CompareOptions {
   /** A condition both tables are read with. */
   filter: string | null;
+  /** A condition for the target when a mapping renames columns: `filter` names the source's. */
+  target_filter?: string | null;
   /** Whether the rows only in the target are deleted. */
   delete_missing: boolean;
+  /** The source columns the rows are matched by; absent for the primary key or a unique key. */
+  key?: string[] | null;
+  /** `[source column, target column]` for the columns the target names differently. */
+  column_map?: [string, string][] | null;
+  /** Source columns left out of the comparison. */
+  exclude?: string[];
+}
+
+/** What comparing a table of the source schema with its namesake of the target found. */
+export interface TableSyncSummary {
+  source: string;
+  /** `null` when the table is only in the source. */
+  target: string | null;
+  same: number;
+  added: number;
+  removed: number;
+  changed: number;
+  /** Why the table is not compared: over 500,000 rows, no usable key, on one side only. */
+  skipped: string | null;
+  only_in: "source" | "target" | null;
+}
+
+export interface TableStatements {
+  table: string;
+  statements: string[];
+  /** How many of `statements`, from the first, are deletes. */
+  deletes: number;
+  warnings: string[];
+}
+
+/** The statements of the tables chosen, and all of them in the order that keeps the foreign keys. */
+export interface SchemaStatements {
+  tables: TableStatements[];
+  statements: string[];
+  /** For each of `statements`, the index in `tables` of the table it belongs to. */
+  owners: number[];
 }
 
 export interface CellChange {
@@ -1639,6 +1729,31 @@ export interface TableScript {
   statements: string[];
   after: string[];
   transactional: boolean;
+  warnings: string[];
+}
+
+/** How an object differs between the two schemas of a comparison. */
+export type ChangeKind = "new" | "changed" | "gone";
+
+/** One difference found by comparing two schemas: an object created, changed or only in the target. */
+export interface ObjectChange {
+  /** Stable between calls: `<kind>:<parent>.<name>` or `<kind>:<name>`. */
+  id: string;
+  kind: "table" | "view" | "materialized_view" | "sequence" | "function" | "procedure" | "trigger";
+  name: string;
+  /** The table of a trigger. */
+  parent: string | null;
+  change: ChangeKind;
+  /** The definition on the source side, and on the target side. */
+  source: string | null;
+  target: string | null;
+  statements: string[];
+  warnings: string[];
+}
+
+/** The differences between two schemas, and what the comparison could not tell. */
+export interface SchemaChanges {
+  changes: ObjectChange[];
   warnings: string[];
 }
 
@@ -1993,6 +2108,43 @@ export interface TransferProfile {
   id: string;
   name: string;
   task: ProfileTask;
+}
+
+/** What a saved comparison compares; see `compare_profiles::CompareKind`. */
+export type CompareKind = "schema" | "table_data" | "schema_data";
+
+/** One side of a saved comparison; the table is set for a comparison of two tables. */
+export interface CompareSide {
+  connection_id: string;
+  database: string | null;
+  schema: string;
+  table?: string | null;
+}
+
+/** The choices of a data comparison, as the dialog keeps them (`TableChoices`). */
+export interface CompareDataChoices {
+  filter: string;
+  target_filter: string;
+  delete_missing: boolean;
+  key: string[];
+  mapping: Record<string, string>;
+  exclude: string[];
+}
+
+/** A saved comparison that runs again with one click or from a scheduled task. No secrets. */
+export interface CompareProfile {
+  id: string;
+  name: string;
+  kind: CompareKind;
+  source: CompareSide;
+  target: CompareSide;
+  /** What a schema comparison does with its script. */
+  output?: "editor" | "flyway" | "liquibase" | null;
+  /** The ids of the differences (schemas) or the tables (schema data sync) left unticked. */
+  excluded: string[];
+  /** Whether a schema comparison turns a column that looks renamed into a rename (off when missing). */
+  detect_renames?: boolean;
+  data?: CompareDataChoices | null;
 }
 
 /** A set of connections worked on together; a connection can be in several. */
@@ -2899,6 +3051,11 @@ export const api = {
   listTransferProfiles: () => invoke<TransferProfile[]>("list_transfer_profiles"),
   /** Saves a profile, new or changed (by id); returns it without the secret key of its bucket. */
   saveTransferProfile: (profile: TransferProfile) => invoke<TransferProfile>("save_transfer_profile", { profile }),
+  listCompareProfiles: () => invoke<CompareProfile[]>("list_compare_profiles"),
+  /** Saves a comparison profile, new or changed (by id). */
+  saveCompareProfile: (profile: CompareProfile) => invoke<CompareProfile>("save_compare_profile", { profile }),
+  /** Refused while a scheduled task runs the comparison; returns the profiles left. */
+  deleteCompareProfile: (id: string) => invoke<CompareProfile[]>("delete_compare_profile", { id }),
   /** Refused while a scheduled task runs the profile; returns the profiles left. */
   deleteTransferProfile: (id: string) => invoke<TransferProfile[]>("delete_transfer_profile", { id }),
   /** Runs a profile as its dialog would; cancelled with `cancelExport`. */
@@ -2975,6 +3132,14 @@ export const api = {
   /** Runs `change` and returns its statements as shown (a password masked). */
   applySecurity: (sessionId: number, change: SecurityChange) =>
     invoke<string[]>("apply_security", { sessionId, change }),
+  listDatabaseDetails: (sessionId: number) => invoke<DatabaseInfo[]>("list_database_details", { sessionId }),
+  databaseOptions: (sessionId: number) => invoke<DatabaseOptions>("database_options", { sessionId }),
+  /** The statements of `change`. */
+  databasePreview: (sessionId: number, change: DatabaseChange) =>
+    invoke<string[]>("database_preview", { sessionId, change }),
+  /** Runs `change` and returns its statements. */
+  applyDatabase: (sessionId: number, change: DatabaseChange) =>
+    invoke<string[]>("apply_database", { sessionId, change }),
   endServerSession: (sessionId: number, id: string, how: EndSession) =>
     invoke<void>("end_server_session", { sessionId, id, how }),
   /** Whether the database can debug routines, and routine `schema.name(argument types)`. */
@@ -3016,8 +3181,9 @@ export const api = {
   /** The statements that create the object `form` describes; fails with `invalid_form` and a message when the database cannot. */
   objectFormSql: (driver: DriverKind, schema: string, form: ObjectForm) =>
     invoke<string[]>("object_form_sql", { driver, schema, form }),
-  applyTableScript: (sessionId: number, script: TableScript) =>
-    invoke<void>("apply_table_script", { sessionId, script }),
+  /** `confirmed`: the dialog showed the script and the user agreed; a production connection refuses it otherwise. */
+  applyTableScript: (sessionId: number, script: TableScript, confirmed: boolean) =>
+    invoke<void>("apply_table_script", { sessionId, script, confirmed }),
   /** The tables of `schema` with their details: those in `tables`, or all when null. */
   schemaTables: (sessionId: number, schema: string, tables: string[] | null) =>
     invoke<SchemaTable[]>("schema_tables", { sessionId, schema, tables }),
@@ -3025,15 +3191,34 @@ export const api = {
   /** The migrations of the project in `folder` against the history tables of `schema`. */
   migrationStatus: (sessionId: number, schema: string, folder: string) =>
     invoke<MigrationToolStatus[]>("migration_status", { sessionId, schema, folder }),
-  /** The script that makes the target schema like the source one. */
-  compareSchemas: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string) =>
-    invoke<{ script: TableScript; sql: string }>("compare_schemas", { sourceSession, sourceSchema, targetSession, targetSchema }),
+  /** The objects that differ between two schemas, each with its definition on both sides. */
+  compareSchemaChanges: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string, detectRenames = false) =>
+    invoke<SchemaChanges>("compare_schema_changes", { sourceSession, sourceSchema, targetSession, targetSchema, detectRenames }),
+  /** The script that makes the target like the source for the objects in `selected` (ids of `compareSchemaChanges`) only. */
+  schemaScript: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string, selected: string[], detectRenames = false) =>
+    invoke<{ script: TableScript; sql: string }>("schema_script", { sourceSession, sourceSchema, targetSession, targetSchema, selected, detectRenames }),
   /** The script for the edits made on an ER diagram: the tables created or changed, and those dropped. */
   erdScript: (sessionId: number, schema: string, designs: TableDesign[], dropped: string[]) =>
     invoke<{ script: TableScript; sql: string }>("erd_script", { sessionId, schema, designs, dropped }),
   /** The rows that differ between two tables with the same key, and the statements that make the target like the source. */
   compareTableData: (sourceSession: number, source: TableRef, targetSession: number, target: TableRef, options: CompareOptions) =>
     invoke<DataDiff>("compare_table_data", { sourceSession, source, targetSession, target, options }),
+  /** Each table of the source schema against the target's, matched by name, in foreign key order. */
+  compareSchemaData: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string, options: CompareOptions) =>
+    invoke<TableSyncSummary[]>("compare_schema_data", { sourceSession, sourceSchema, targetSession, targetSchema, options }),
+  /** The statements that make the chosen tables of the target like the source's, in the order of the foreign keys. */
+  schemaDataStatements: (
+    sourceSession: number,
+    sourceSchema: string,
+    targetSession: number,
+    targetSchema: string,
+    tables: string[],
+    options: CompareOptions,
+  ) => invoke<SchemaStatements>("schema_data_statements", { sourceSession, sourceSchema, targetSession, targetSchema, tables, options }),
+  /** Runs the statements on the target in one transaction, rolled back on the first error. */
+  /** `confirmed`: the dialog showed the statements and the user agreed; a production connection refuses them otherwise. */
+  applyDataSync: (targetSession: number, statements: string[], confirmed: boolean) =>
+    invoke<{ done: number; warning: string | null }>("apply_data_sync", { targetSession, statements, confirmed }),
   /** Takes a snapshot of the schema's structure; nothing is stored if it is the same as the latest. */
   takeSchemaSnapshot: (sessionId: number, connectionId: string, database: string | null, schema: string, label: string | null) =>
     invoke<SnapshotTaken>("take_schema_snapshot", { sessionId, connectionId, database, schema, label }),

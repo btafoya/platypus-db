@@ -41,7 +41,7 @@ and, optionally, a password of 8 characters at least, which encrypts the file an
 saved passwords. On the other computer, **Import connections** reads it. Without a password the
 file holds no credential.
 
-To keep settings, connections and scripts in step across your computers, use Settings › **Sync**
+To keep settings, connections, scripts and comparison profiles in step across your computers, use Settings › **Sync**
 with a folder in a cloud drive. See [FEATURES.md](../FEATURES.md#sharing-and-sync).
 
 ## Scripts and Git

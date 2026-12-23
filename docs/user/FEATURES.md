@@ -450,17 +450,45 @@ created again with its rows copied.
   column they reference. The `CREATE INDEX` or `DROP INDEX` that fixes a finding opens in the
   SQL editor, to review and run there.
 - **Compare with…**: pick another schema of the same kind of database, on this connection or
-  another one: the script that makes it like this one (tables created, altered and dropped,
-  in an order the foreign keys allow) opens in the SQL editor of that connection. Tables and
-  their parts are matched by name, so a renamed column is a dropped column and a new one.
-  *Output* can also save the script as a Flyway migration (`V<timestamp>__<description>.sql`)
-  or a Liquibase changelog in formatted SQL, one changeset per statement.
+  another one. The result is a checklist of differences grouped by kind: tables, views,
+  materialized views, sequences, functions, procedures and triggers, each marked new, changed or
+  only in the target. Select one to see its definition on both sides, line by line; tick what to
+  synchronize and the script below follows (new and changed are ticked at first, objects only in
+  the target are not). Objects are matched by name and definitions are compared without regard to
+  spacing, comments or the case of keywords, so a view the database reformatted is not a change;
+  a renamed column is a dropped column and a new one. Statements are ordered by what depends on
+  what (sequences, tables, views and routines, triggers; drops in reverse). A changed sequence is
+  altered, never dropped, so it keeps its value. *Open in editor* puts the script in the SQL editor
+  of the target, *Output* saves it as a Flyway migration (`V<timestamp>__<description>.sql`) or a
+  Liquibase changelog in formatted SQL, and *Apply to target…* runs it from the dialog, one
+  statement at a time, stopping at the first error and naming it. Applying asks you to type the
+  target schema's name when the script drops something or the connection is marked production,
+  and is not offered on read-only connections.
 - **Compare data with…**: right-click a table and pick a table of another database of the
-  same kind (or of this one): rows are matched by primary key, optionally filtered with a
-  `WHERE` condition, and counted as same, only in the source, changed or only in the target,
-  with the first 200 differences shown cell by cell. *Open script* gives the `INSERT`,
-  `UPDATE` (changed columns only) and, if asked, `DELETE` statements that make the target
-  like the source. Up to 500,000 rows per table.
+  same kind (or of this one): rows are matched by primary key, or by columns you choose, optionally
+  filtered with a `WHERE` condition, and counted as same, only in the source, changed or only in the
+  target, with the first 200 differences shown cell by cell. Columns with other names on the target
+  can be mapped, and columns left out of the comparison. *Open script* gives the `INSERT`, `UPDATE`
+  (changed columns only) and, if asked, `DELETE` statements that make the target like the source;
+  *Apply to target…* runs them in one transaction that is rolled back if any statement fails (typing
+  `DELETE` to confirm when rows are deleted). Up to 500,000 rows per table.
+- **Sync data with…** (schema menu): compares the data of every table of a schema with the tables of
+  the same name in another schema, with a summary per table (same, only in the source, changed, only
+  in the target; tables over the limit, without a key, or on one side only are skipped and say why).
+  Tick the tables to synchronize and apply: rows are deleted children first and inserted parents
+  first, in one transaction, and each table shows its result.
+- **Comparison profiles**: *Save profile…* in the schema compare, data compare and *Sync data with…*
+  dialogs keeps the source, target, output, what you unticked and the data options (key, mapping,
+  filters) under a name; the profile picker fills the dialog and *Run* compares with one click.
+  Profiles hold no passwords, only connection ids and schema and table names, and travel with the
+  encrypted sync like scripts do (a profile whose connection is missing on another computer stays
+  listed and shows as unusable; a name already taken there gets a " (2)" suffix; a profile that a
+  scheduled task runs on that computer is not removed by a deletion made elsewhere). A schema profile can be scheduled
+  (*Schedule…* in the result, or the task kind "Compare two schemas" in the scheduled tasks):
+  a run with differences shows as failed in the run history with their count, and does not retry.
+- **Renamed columns** (opt-in, *Detect renamed columns* in the schema compare): a column dropped on
+  one side and added on the other with the same type, nullability, default and position, and no
+  other candidate, becomes a `RENAME COLUMN` that keeps its data, with a warning to check it.
 - **Schema history**: snapshots of a schema's tables, taken by hand or by a scheduled task
   (only when something changed); tick two, or one and *Now*, to see what changed by table
   and open the script between them.
@@ -551,6 +579,16 @@ box resize by their edge or corner; the list keeps its width.
   tables and routines (with grant option) from a form, with the SQL previewed first. Passwords
   are masked in the preview and never reach the query log. PostgreSQL, MySQL, MariaDB, SQL
   Server and ClickHouse.
+- **Databases**: the server's databases with owner, encoding, collation, size and open
+  sessions; create, change (owner, connection limit, comment, collation, rename, where the
+  server allows) and drop them from a form with the SQL previewed first. Dropping asks you to
+  type the database's name, can end the connected sessions first where the server can, and is
+  refused for the server's own databases and the one you are connected to. A **Permissions**
+  matrix shows who has which privilege on the selected database and turns your ticks into
+  `GRANT` and `REVOKE` statements, previewed before they run. Not on read-only connections.
+  PostgreSQL, MySQL, MariaDB, SQL Server and ClickHouse. On PostgreSQL, **Copy…** makes a new
+  database from the selected one (`CREATE DATABASE … TEMPLATE`), which needs every other session
+  of the source database closed.
 - **Debug…** a PL/pgSQL function or procedure (PostgreSQL with the `pldebugger` extension):
   arguments in a form, then step into, step over, continue (F11, F10, F5), breakpoints on the
   source, the stack, variables you can change, and the result at the end.
@@ -808,8 +846,8 @@ through the MCP server.
   SQL, its title and, if asked, the parameter values, naming the database but never a password.
   Opening one (palette, drag and drop, double click) finds the matching saved connection, or
   offers a new one filled in, and shows the query without running it.
-- **Sync** (Settings): settings, connections without passwords, projects and scripts kept in
-  one end-to-end encrypted file in a folder you choose (a cloud drive, a network share); other
+- **Sync** (Settings): settings, connections without passwords, projects, scripts and comparison profiles
+  kept in one end-to-end encrypted file in a folder you choose (a cloud drive, a network share); other
   computers with the same passphrase merge it with their own, keeping both versions of
   something changed on two sides.
 - **Shared projects**: *Share project…* writes a project's connections (without credentials)

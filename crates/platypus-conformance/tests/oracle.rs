@@ -1103,7 +1103,7 @@ async fn qa3_compare(src: &dyn Connection, dst: &dyn Connection) -> platypus_sch
     let current = platypus_schema::load_designs(dst, d, "QA3C_DST")
         .await
         .unwrap();
-    platypus_schema::compare(d, "QA3C_DST", "QA3C_SRC", &wanted, &current).unwrap()
+    platypus_schema::compare(d, "QA3C_DST", "QA3C_SRC", &wanted, &current, false).unwrap()
 }
 
 /// Comparing two users' schemas: identical ones need nothing (identity columns, constraints

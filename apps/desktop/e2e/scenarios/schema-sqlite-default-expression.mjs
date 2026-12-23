@@ -36,7 +36,7 @@ export default async function (page, { dir }) {
       columns: [col("id", "INTEGER", { nullable: false, primary_key: true }), col("c", "TEXT", { default: "datetime('now')" }), col("d", "INT", { default: "1+2" })],
       primary_key_name: null, indexes: [], foreign_keys: [], constraints: [], comment: null, options: null,
     });
-    const run = await invoke(page, "apply_table_script", { sessionId: l.sid, script: created.script });
+    const run = await invoke(page, "apply_table_script", { sessionId: l.sid, script: created.script, confirmed: true });
     if (run.err) problems.push(`a new table with default datetime('now'): ${run.err}\n${created.sql}`);
   } catch (e) {
     problems.push(String(e.message));

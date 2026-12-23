@@ -2664,6 +2664,292 @@ fn assert_metric(backend: &str, what: &str, metric: &platypus_core::Metric) {
     );
 }
 
+/// Runs the statements of `change` on `conn`.
+async fn apply_database_change(
+    conn: &dyn Connection,
+    dialect: platypus_sql::Dialect,
+    current: &str,
+    change: &platypus_core::DatabaseChange,
+) -> Result<(), Error> {
+    let statements = platypus_sql::databases::statements(dialect, change, Some(current))
+        .map_err(Error::Other)?;
+    for statement in statements {
+        run(conn, &statement).await?;
+    }
+    Ok(())
+}
+
+/// Drops the throwaway databases `names`, ignoring those that are not there.
+async fn drop_test_databases(
+    conn: &dyn Connection,
+    dialect: platypus_sql::Dialect,
+    current: &str,
+    names: &[&str],
+) {
+    for name in names {
+        let drop = platypus_core::DatabaseChange::Drop {
+            name: (*name).to_owned(),
+            force: true,
+        };
+        let _ = apply_database_change(conn, dialect, current, &drop).await;
+    }
+}
+
+/// Creates, alters and drops `platypus_dbm_test` and checks the list after each step.
+async fn database_round_trip(b: &Backend, conn: &dyn Connection) {
+    use platypus_core::{DatabaseChange, DatabaseSpec};
+
+    let dialect = platypus_sql::Dialect::from(b.config.driver);
+    let (name, renamed) = ("platypus_dbm_test", "platypus_dbm_test2");
+    let spec = |name: &str| DatabaseSpec {
+        name: name.to_owned(),
+        ..DatabaseSpec::default()
+    };
+    // What altering changes, and how the list shows it afterwards.
+    let alter = match b.config.driver {
+        DriverKind::Postgres => DatabaseSpec {
+            comment: Some("conformance".to_owned()),
+            connection_limit: Some(7),
+            ..spec(name)
+        },
+        DriverKind::MySql => DatabaseSpec {
+            encoding: Some("utf8mb4".to_owned()),
+            collation: Some("utf8mb4_bin".to_owned()),
+            ..spec(name)
+        },
+        DriverKind::SqlServer => DatabaseSpec {
+            rename_to: Some(renamed.to_owned()),
+            ..spec(name)
+        },
+        _ => DatabaseSpec {
+            comment: Some("conformance".to_owned()),
+            ..spec(name)
+        },
+    };
+    let current_name = b.config.database.clone();
+    // A leftover of an earlier run that did not get to clean up.
+    drop_test_databases(conn, dialect, &current_name, &[name, renamed]).await;
+
+    let outcome: Result<(), String> = async {
+        let step = |what: &'static str| move |e: Error| format!("{what}: {e}");
+        apply_database_change(
+            conn,
+            dialect,
+            &current_name,
+            &DatabaseChange::Create { spec: spec(name) },
+        )
+        .await
+        .map_err(step("create"))?;
+        let list = conn.database_details().await.map_err(step("details"))?;
+        let made = list
+            .iter()
+            .find(|d| d.name == name)
+            .ok_or(format!("created database missing: {list:?}"))?;
+        if made.current || made.system {
+            return Err(format!("created database flagged: {made:?}"));
+        }
+
+        apply_database_change(
+            conn,
+            dialect,
+            &current_name,
+            &DatabaseChange::Alter {
+                spec: alter.clone(),
+            },
+        )
+        .await
+        .map_err(step("alter"))?;
+        let list = conn.database_details().await.map_err(step("details"))?;
+        let name_now = alter.rename_to.as_deref().unwrap_or(name);
+        let altered = list
+            .iter()
+            .find(|d| d.name == name_now)
+            .ok_or(format!("altered database missing: {list:?}"))?;
+        if let Some(limit) = alter.connection_limit
+            && altered.connection_limit != Some(limit)
+        {
+            return Err(format!("connection limit not applied: {altered:?}"));
+        }
+        if alter.comment.is_some() && altered.comment != alter.comment {
+            return Err(format!("comment not applied: {altered:?}"));
+        }
+        if let Some(collation) = &alter.collation
+            && altered.collation.as_deref() != Some(collation.as_str())
+        {
+            return Err(format!("collation not applied: {altered:?}"));
+        }
+
+        apply_database_change(
+            conn,
+            dialect,
+            &current_name,
+            &DatabaseChange::Drop {
+                name: name_now.to_owned(),
+                force: false,
+            },
+        )
+        .await
+        .map_err(step("drop"))?;
+        let list = conn.database_details().await.map_err(step("details"))?;
+        if list.iter().any(|d| d.name == name || d.name == renamed) {
+            return Err(format!("dropped database still listed: {list:?}"));
+        }
+        Ok(())
+    }
+    .await;
+    drop_test_databases(conn, dialect, &current_name, &[name, renamed]).await;
+    if let Err(e) = outcome {
+        panic!("{}: databases round trip: {e}", b.name);
+    }
+}
+
+/// The databases the manager lists include the one the session is in, marked current and not
+/// system, and a database made, altered and dropped through `platypus_sql::databases` shows
+/// up (and goes away) in the list.
+#[tokio::test]
+async fn manages_databases() {
+    use platypus_core::DatabaseChange;
+
+    let _serial = SERIAL.lock().await;
+
+    for b in backends().await {
+        let conn = b.connect().await;
+        let caps = conn.capabilities();
+        let list = conn.database_details().await;
+        assert_eq!(
+            matches!(list, Err(Error::Unsupported(_))),
+            !caps.database_admin,
+            "{}: database_details vs capabilities.database_admin",
+            b.name
+        );
+        if !caps.database_admin {
+            continue;
+        }
+        let list = list.unwrap_or_else(|e| panic!("{}: database_details: {e}", b.name));
+        assert!(
+            list.windows(2).all(|w| w[0].name <= w[1].name),
+            "{}: not sorted: {list:?}",
+            b.name
+        );
+        let current: Vec<_> = list.iter().filter(|d| d.current).collect();
+        assert_eq!(current.len(), 1, "{}: current: {list:?}", b.name);
+        assert!(
+            current[0].name.eq_ignore_ascii_case(&b.config.database),
+            "{}: current {:?} vs {:?}",
+            b.name,
+            current[0].name,
+            b.config.database
+        );
+        assert!(!current[0].system, "{}: {:?}", b.name, current[0]);
+        assert!(
+            list.iter().any(|d| d.system),
+            "{}: no system database: {list:?}",
+            b.name
+        );
+
+        database_round_trip(&b, conn.as_ref()).await;
+
+        // The session's own database is refused before any statement is written.
+        let refused = platypus_sql::databases::statements(
+            platypus_sql::Dialect::from(b.config.driver),
+            &DatabaseChange::Drop {
+                name: b.config.database.clone(),
+                force: false,
+            },
+            Some(&b.config.database),
+        );
+        assert!(refused.is_err(), "{}: {refused:?}", b.name);
+    }
+}
+
+/// PostgreSQL copies a database with `CREATE DATABASE .. TEMPLATE`: the copy has the rows of
+/// the source, and a source that is in use is refused with a reason the app can show.
+#[tokio::test]
+async fn copies_a_database() {
+    use platypus_core::{DatabaseChange, DatabaseSpec};
+
+    let _serial = SERIAL.lock().await;
+    let (source, copy) = ("platypus_dbm_src", "platypus_dbm_copy");
+    for b in backends().await {
+        if b.config.driver != DriverKind::Postgres {
+            continue;
+        }
+        let dialect = platypus_sql::Dialect::from(b.config.driver);
+        assert!(platypus_sql::databases::attributes(dialect).copy);
+        let conn = b.connect().await;
+        let current = b.config.database.clone();
+        let make = |name: &str, template: Option<&str>| DatabaseChange::Create {
+            spec: DatabaseSpec {
+                name: name.to_owned(),
+                template: template.map(str::to_owned),
+                ..DatabaseSpec::default()
+            },
+        };
+        drop_test_databases(conn.as_ref(), dialect, &current, &[copy, source]).await;
+        let outcome: Result<(), String> = async {
+            apply_database_change(conn.as_ref(), dialect, &current, &make(source, None))
+                .await
+                .map_err(|e| format!("create source: {e}"))?;
+            let mut config = b.config.clone();
+            config.database = source.to_owned();
+            let inside = driver(config.driver)
+                .connect(&config)
+                .await
+                .map_err(|e| format!("connect source: {e}"))?;
+            for sql in [
+                "CREATE TABLE kept (id int)",
+                "INSERT INTO kept VALUES (1), (2), (3)",
+            ] {
+                run(inside.as_ref(), sql)
+                    .await
+                    .map_err(|e| format!("fill source: {e}"))?;
+            }
+
+            // The source is in use: the server refuses and says why.
+            let busy =
+                apply_database_change(conn.as_ref(), dialect, &current, &make(copy, Some(source)))
+                    .await
+                    .expect_err("a template in use is refused");
+            if !busy.to_string().contains("being accessed by other users") {
+                return Err(format!("unexpected refusal: {busy}"));
+            }
+            drop(inside);
+            // The server frees the backend a moment after the connection closes.
+            let mut done = Err(Error::Other("not tried".to_owned()));
+            for _ in 0..20 {
+                done = apply_database_change(
+                    conn.as_ref(),
+                    dialect,
+                    &current,
+                    &make(copy, Some(source)),
+                )
+                .await;
+                if done.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            done.map_err(|e| format!("copy: {e}"))?;
+
+            config.database = copy.to_owned();
+            let in_copy = driver(config.driver)
+                .connect(&config)
+                .await
+                .map_err(|e| format!("connect copy: {e}"))?;
+            let batches = collect(&b, in_copy.as_ref(), "SELECT count(*) FROM kept").await;
+            if cell(&batches[0], 0, 0).as_deref() != Some("3") {
+                return Err(format!("rows of the copy: {:?}", cell(&batches[0], 0, 0)));
+            }
+            Ok(())
+        }
+        .await;
+        drop_test_databases(conn.as_ref(), dialect, &current, &[copy, source]).await;
+        if let Err(e) = outcome {
+            panic!("{}: copy a database: {e}", b.name);
+        }
+    }
+}
+
 /// The load snapshot has its gauges and counters where the server keeps them, the counters
 /// do not go back between two snapshots, and what is missing says why.
 #[tokio::test]
@@ -8199,7 +8485,7 @@ async fn compares_and_lints_schemas() {
             }],
             ..TableDesign::default()
         });
-        let script = platypus_schema::compare(d, &b.schema, &b.schema, &wanted, &current)
+        let script = platypus_schema::compare(d, &b.schema, &b.schema, &wanted, &current, false)
             .unwrap_or_else(|e| panic!("{}: {e}", b.name));
         assert_eq!(script.statements.len(), 2, "{}: {}", b.name, script.text(d));
         apply_script(b, &*conn, &script).await;
@@ -8215,10 +8501,10 @@ async fn compares_and_lints_schemas() {
         assert_eq!(unindexed, d != Dialect::MySql, "{}: {findings:?}", b.name);
 
         let now = schema_designs(b, &*conn).await;
-        let same = platypus_schema::compare(d, &b.schema, &b.schema, &now, &now)
+        let same = platypus_schema::compare(d, &b.schema, &b.schema, &now, &now, false)
             .unwrap_or_else(|e| panic!("{}: {e}", b.name));
         assert_eq!(same.statements, Vec::<String>::new(), "{}", b.name);
-        let script = platypus_schema::compare(d, &b.schema, &b.schema, &current, &now)
+        let script = platypus_schema::compare(d, &b.schema, &b.schema, &current, &now, false)
             .unwrap_or_else(|e| panic!("{}: {e}", b.name));
         assert_eq!(script.statements.len(), 2, "{}: {}", b.name, script.text(d));
         assert!(
@@ -8666,7 +8952,7 @@ async fn qa3_compare(conn: &dyn Connection, driver: DriverKind) -> platypus_sche
     let dst = platypus_schema::load_designs(conn, d, QA3_DST)
         .await
         .unwrap();
-    platypus_schema::compare(d, QA3_DST, QA3_SRC, &src, &dst).unwrap()
+    platypus_schema::compare(d, QA3_DST, QA3_SRC, &src, &dst, false).unwrap()
 }
 
 /// Runs `script` as the SQL editor does: its text, one statement after the other.
@@ -8952,8 +9238,8 @@ async fn compares_table_data() {
                 .unwrap_or_else(|e| panic!("{}: {sql}: {e}", b.name));
         }
         let options = CompareOptions {
-            filter: None,
             delete_missing: true,
+            ..CompareOptions::default()
         };
         let diff = compare_data(conn, conn, d, (&src, &dst), &options)
             .await
@@ -8984,7 +9270,7 @@ async fn compares_table_data() {
         // A filter narrows both tables.
         let narrow = CompareOptions {
             filter: Some("id = 1".to_owned()),
-            delete_missing: false,
+            ..CompareOptions::default()
         };
         let filtered = compare_data(conn, conn, d, (&src, &dst), &narrow)
             .await
@@ -8993,6 +9279,390 @@ async fn compares_table_data() {
         for t in [&src, &dst] {
             let _ = run(conn, &format!("DROP TABLE {}", q(t))).await;
         }
+    }
+}
+
+/// The data sync with a key of the user's choosing, a column mapping and an excluded column:
+/// compared, applied in one transaction and compared again, nothing differs; a failing
+/// statement rolls the whole transaction back and names itself.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn syncs_table_data_with_a_key_and_a_mapping() {
+    use platypus_sql::Dialect;
+    use platypus_transfer::compare::{CompareOptions, TableRef, compare_data};
+    use platypus_transfer::sync::apply_statements;
+
+    let _serial = SERIAL.lock().await;
+    for b in backends().await {
+        let d = Dialect::from(b.config.driver);
+        match d {
+            Dialect::Postgres if b.name == "postgres" => {}
+            Dialect::MySql | Dialect::SqlServer | Dialect::DuckDb => {}
+            Dialect::Sqlite if b.name == "sqlite" => {}
+            _ => continue,
+        }
+        let conn = b.connect().await;
+        let conn = &*conn;
+        let table = |name: &str| TableRef {
+            schema: b.schema.clone(),
+            name: name.to_owned(),
+        };
+        let (src, dst) = (table("conf_sync_src"), table("conf_sync_dst"));
+        let q = |t: &TableRef| d.qualified(Some(&t.schema), &t.name);
+        let text = if d == Dialect::SqlServer {
+            "nvarchar(50)"
+        } else {
+            "varchar(50)"
+        };
+        for t in [&src, &dst] {
+            let _ = run(conn, &format!("DROP TABLE {}", q(t))).await;
+        }
+        for sql in [
+            format!(
+                "CREATE TABLE {} (id int PRIMARY KEY, code {text}, name {text}, note {text})",
+                q(&src)
+            ),
+            format!(
+                "CREATE TABLE {} (ident int PRIMARY KEY, code {text}, title {text}, note {text})",
+                q(&dst)
+            ),
+            format!(
+                "INSERT INTO {} VALUES (1, 'a', 'Alpha', 'x'), (2, 'b', 'Beta', 'x'), (3, 'c', 'Gamma', 'x')",
+                q(&src)
+            ),
+            // `b` differs, `c` is missing, `z` is only here; the notes differ but are excluded.
+            format!(
+                "INSERT INTO {} VALUES (1, 'a', 'Alpha', 'y'), (2, 'b', 'beta', 'y'), (90, 'z', 'Zeta', 'y')",
+                q(&dst)
+            ),
+        ] {
+            run(conn, &sql)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {sql}: {e}", b.name));
+        }
+        let options = CompareOptions {
+            key: Some(vec!["code".to_owned()]),
+            column_map: Some(vec![
+                ("id".to_owned(), "ident".to_owned()),
+                ("name".to_owned(), "title".to_owned()),
+            ]),
+            exclude: vec!["note".to_owned()],
+            delete_missing: true,
+            ..CompareOptions::default()
+        };
+        let diff = compare_data(conn, conn, d, (&src, &dst), &options)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", b.name));
+        assert_eq!(
+            (diff.same, diff.added, diff.changed, diff.removed),
+            (1, 1, 1, 1),
+            "{}: {:?}",
+            b.name,
+            diff.samples
+        );
+        assert_eq!(diff.key, ["code"], "{}", b.name);
+        // The statements write the target's names.
+        assert!(
+            diff.statements.iter().any(|s| s.contains("title")),
+            "{}: {:?}",
+            b.name,
+            diff.statements
+        );
+
+        // A statement that fails undoes the ones before it, and says which it was.
+        let count = || format!("SELECT COUNT(*) FROM {}", q(&dst));
+        let rows = |sql: String| async move {
+            let mut stream = match execute(conn, &sql).await.unwrap() {
+                ExecResult::Rows(s) => s,
+                ExecResult::Affected { .. } => panic!("no rows"),
+            };
+            let batch = stream.next().await.unwrap().unwrap();
+            platypus_transfer::import::rows_text(&batch).unwrap()[0][0]
+                .clone()
+                .unwrap()
+        };
+        let before = rows(count()).await;
+        let broken = vec![
+            format!(
+                "INSERT INTO {} (ident, code, title) VALUES (500, 'new', 'N')",
+                q(&dst)
+            ),
+            format!(
+                "INSERT INTO {} (ident, code, title) VALUES (1, 'dup', 'D')",
+                q(&dst)
+            ),
+            format!("DELETE FROM {}", q(&dst)),
+        ];
+        let failed = apply_statements(conn, &broken).await.unwrap_err();
+        assert_eq!(failed.number, 2, "{}: {failed:?}", b.name);
+        assert!(failed.statement.contains("'dup'"), "{}", b.name);
+        assert_eq!(rows(count()).await, before, "{}: rolled back", b.name);
+        assert!(
+            conn.transaction().autocommit,
+            "{}: autocommit restored",
+            b.name
+        );
+        assert!(!conn.transaction().open, "{}", b.name);
+
+        // The real statements, in one transaction: compared again, nothing differs.
+        let done = apply_statements(conn, &diff.statements)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e:?}", b.name));
+        assert_eq!(done.done, diff.statements.len(), "{}", b.name);
+        let again = compare_data(conn, conn, d, (&src, &dst), &options)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", b.name));
+        assert_eq!(
+            (again.same, again.statements.len()),
+            (3, 0),
+            "{}: {:?}",
+            b.name,
+            again.samples
+        );
+        // The excluded column was not touched.
+        let notes = rows(format!("SELECT COUNT(*) FROM {} WHERE note = 'y'", q(&dst))).await;
+        assert_eq!(notes, "2", "{}", b.name);
+        for t in [&src, &dst] {
+            let _ = run(conn, &format!("DROP TABLE {}", q(t))).await;
+        }
+    }
+}
+
+/// The data of a whole schema: tables matched by name, summarized, and synchronized parents
+/// before children; compared again, no table differs.
+#[tokio::test]
+async fn syncs_the_data_of_a_schema() {
+    use platypus_sql::Dialect;
+    use platypus_transfer::compare::CompareOptions;
+    use platypus_transfer::sync::{
+        Ends, apply_statements, compare_schema_data, schema_data_statements,
+    };
+
+    let _serial = SERIAL.lock().await;
+    for b in backends().await {
+        if b.name != "postgres" {
+            continue;
+        }
+        let conn = b.connect().await;
+        let conn = &*conn;
+        for schema in ["conf_ds_a", "conf_ds_b"] {
+            run(conn, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                .await
+                .unwrap();
+            run(conn, &format!("CREATE SCHEMA {schema}")).await.unwrap();
+            for sql in [
+                format!("CREATE TABLE {schema}.parent (id int PRIMARY KEY, name text)"),
+                format!(
+                    "CREATE TABLE {schema}.child (id int PRIMARY KEY, parent_id int REFERENCES {schema}.parent (id), n int)"
+                ),
+                format!("CREATE TABLE {schema}.same (id int PRIMARY KEY)"),
+            ] {
+                run(conn, &sql).await.unwrap();
+            }
+        }
+        for sql in [
+            "INSERT INTO conf_ds_a.parent VALUES (1, 'one'), (2, 'two')",
+            "INSERT INTO conf_ds_a.child VALUES (1, 1, 5), (2, 2, 6)",
+            "INSERT INTO conf_ds_a.same VALUES (1)",
+            "INSERT INTO conf_ds_b.parent VALUES (1, 'old'), (9, 'gone')",
+            "INSERT INTO conf_ds_b.child VALUES (9, 9, 1)",
+            "INSERT INTO conf_ds_b.same VALUES (1)",
+            "CREATE TABLE conf_ds_a.only_source (id int PRIMARY KEY)",
+            "CREATE TABLE conf_ds_b.only_target (id int PRIMARY KEY)",
+        ] {
+            run(conn, sql).await.unwrap();
+        }
+        let ends = Ends {
+            source: conn,
+            target: conn,
+            dialect: Dialect::Postgres,
+            source_schema: "conf_ds_a",
+            target_schema: "conf_ds_b",
+        };
+        let options = CompareOptions {
+            delete_missing: true,
+            ..CompareOptions::default()
+        };
+        let summary = compare_schema_data(&ends, &options).await.unwrap();
+        let by = |n: &str| summary.iter().find(|s| s.source == n).unwrap();
+        let counts = |n: &str| {
+            let s = by(n);
+            (s.same, s.added, s.changed, s.removed, s.skipped.is_some())
+        };
+        assert_eq!(counts("parent"), (0, 1, 1, 1, false), "{summary:?}");
+        assert_eq!(counts("child"), (0, 2, 0, 1, false), "{summary:?}");
+        assert_eq!(counts("same"), (1, 0, 0, 0, false), "{summary:?}");
+        assert!(by("only_source").skipped.is_some() && by("only_source").target.is_none());
+        assert!(by("only_target").skipped.is_some());
+        let position = |n: &str| summary.iter().position(|s| s.source == n).unwrap();
+        assert!(position("parent") < position("child"), "{summary:?}");
+
+        let tables = ["child".to_owned(), "parent".to_owned()];
+        let plan = schema_data_statements(&ends, &tables, &options)
+            .await
+            .unwrap();
+        assert_eq!(plan.tables[0].table, "parent");
+        // The child's delete runs before the parent's, the parent's insert before the child's.
+        let at = |needle: &str| {
+            plan.statements
+                .iter()
+                .position(|s| s.contains(needle))
+                .unwrap()
+        };
+        assert!(at("DELETE FROM conf_ds_b.child") < at("DELETE FROM conf_ds_b.parent"));
+        assert!(at("INSERT INTO conf_ds_b.parent") < at("INSERT INTO conf_ds_b.child"));
+        apply_statements(conn, &plan.statements)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let again = compare_schema_data(&ends, &options).await.unwrap();
+        for s in again.iter().filter(|s| s.only_in.is_none()) {
+            assert_eq!((s.added, s.changed, s.removed), (0, 0, 0), "{again:?}");
+        }
+        for schema in ["conf_ds_a", "conf_ds_b"] {
+            run(conn, &format!("DROP SCHEMA {schema} CASCADE"))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// A parent only in the target that a child there refers to, and the source repoints the child:
+/// the parent's delete must come after the child's update. A table that refers to itself has
+/// its rows written in dependency order: a child before its parent in key order is inserted
+/// after it, and a subtree is deleted from the leaves up.
+#[tokio::test]
+async fn syncs_a_deleted_parent_after_its_child_is_repointed() {
+    use platypus_sql::Dialect;
+    use platypus_transfer::compare::CompareOptions;
+    use platypus_transfer::sync::{
+        Ends, apply_statements, compare_schema_data, schema_data_statements,
+    };
+
+    let _serial = SERIAL.lock().await;
+    for b in backends().await {
+        if b.name != "postgres" {
+            continue;
+        }
+        let conn = b.connect().await;
+        let conn = &*conn;
+        for schema in ["conf_dr_a", "conf_dr_b"] {
+            run(conn, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                .await
+                .unwrap();
+            run(conn, &format!("CREATE SCHEMA {schema}")).await.unwrap();
+            for sql in [
+                format!("CREATE TABLE {schema}.p (id int PRIMARY KEY)"),
+                format!(
+                    "CREATE TABLE {schema}.c (id int PRIMARY KEY, p_id int REFERENCES {schema}.p (id))"
+                ),
+                format!(
+                    "CREATE TABLE {schema}.category (id int PRIMARY KEY, parent_id int REFERENCES {schema}.category (id))"
+                ),
+            ] {
+                run(conn, &sql).await.unwrap();
+            }
+        }
+        for sql in [
+            "INSERT INTO conf_dr_a.p VALUES (1)",
+            "INSERT INTO conf_dr_a.c VALUES (1, 1)",
+            "INSERT INTO conf_dr_a.category VALUES (1, NULL), (2, 1), (5, 9), (9, NULL)",
+            "INSERT INTO conf_dr_b.p VALUES (1), (9)",
+            "INSERT INTO conf_dr_b.c VALUES (1, 9)",
+            "INSERT INTO conf_dr_b.category VALUES (20, NULL), (21, 20), (22, 21), (23, 22)",
+        ] {
+            run(conn, sql).await.unwrap();
+        }
+        let ends = Ends {
+            source: conn,
+            target: conn,
+            dialect: Dialect::Postgres,
+            source_schema: "conf_dr_a",
+            target_schema: "conf_dr_b",
+        };
+        let options = CompareOptions {
+            delete_missing: true,
+            ..CompareOptions::default()
+        };
+        let tables = ["c".to_owned(), "category".to_owned(), "p".to_owned()];
+        let plan = schema_data_statements(&ends, &tables, &options)
+            .await
+            .unwrap();
+        let category = plan.tables.iter().find(|t| t.table == "category").unwrap();
+        assert_eq!(category.warnings, Vec::<String>::new());
+        apply_statements(conn, &plan.statements)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let ids = collect(
+            &b,
+            conn,
+            "SELECT string_agg(id::text, ',' ORDER BY id) FROM conf_dr_b.category",
+        )
+        .await;
+        assert_eq!(cell(&ids[0], 0, 0).as_deref(), Some("1,2,5,9"));
+        let again = compare_schema_data(&ends, &options).await.unwrap();
+        for s in again.iter().filter(|s| s.only_in.is_none()) {
+            assert_eq!((s.added, s.changed, s.removed), (0, 0, 0), "{again:?}");
+        }
+        for schema in ["conf_dr_a", "conf_dr_b"] {
+            run(conn, &format!("DROP SCHEMA {schema} CASCADE"))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// A single table that refers to itself: the target has 3 (root) and 7 (child of 3); the source
+/// drops 3 and makes 7 a root. The delete of 3 must come after the update of 7.
+#[tokio::test]
+async fn syncs_a_self_referencing_table_deleting_a_repointed_parent() {
+    use platypus_sql::Dialect;
+    use platypus_transfer::compare::{CompareOptions, TableRef, compare_data};
+    use platypus_transfer::sync::apply_statements;
+
+    let _serial = SERIAL.lock().await;
+    for b in backends().await {
+        if b.name != "postgres" {
+            continue;
+        }
+        let conn = b.connect().await;
+        let conn = &*conn;
+        run(conn, "DROP SCHEMA IF EXISTS conf_selfdel CASCADE")
+            .await
+            .unwrap();
+        run(conn, "CREATE SCHEMA conf_selfdel").await.unwrap();
+        for sql in [
+            "CREATE TABLE conf_selfdel.src (id int PRIMARY KEY, parent_id int)",
+            "CREATE TABLE conf_selfdel.dst (id int PRIMARY KEY, parent_id int REFERENCES conf_selfdel.dst (id))",
+            "INSERT INTO conf_selfdel.src VALUES (7, NULL)",
+            "INSERT INTO conf_selfdel.dst VALUES (3, NULL), (7, 3)",
+        ] {
+            run(conn, sql).await.unwrap();
+        }
+        let table = |name: &str| TableRef {
+            schema: "conf_selfdel".to_owned(),
+            name: name.to_owned(),
+        };
+        let (src, dst) = (table("src"), table("dst"));
+        let options = CompareOptions {
+            key: Some(vec!["id".to_owned()]),
+            delete_missing: true,
+            ..CompareOptions::default()
+        };
+        let diff = compare_data(conn, conn, Dialect::Postgres, (&src, &dst), &options)
+            .await
+            .unwrap();
+        assert_eq!((diff.changed, diff.removed), (1, 1), "{diff:?}");
+        apply_statements(conn, &diff.statements)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}: {:?}", diff.statements));
+        let ids = collect(
+            &b,
+            conn,
+            "SELECT string_agg(id::text || ':' || coalesce(parent_id::text, '-'), ',' ORDER BY id) FROM conf_selfdel.dst",
+        )
+        .await;
+        assert_eq!(cell(&ids[0], 0, 0).as_deref(), Some("7:-"));
+        run(conn, "DROP SCHEMA conf_selfdel CASCADE").await.unwrap();
     }
 }
 

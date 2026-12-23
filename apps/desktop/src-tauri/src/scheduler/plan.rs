@@ -1,4 +1,4 @@
-//! Scheduled tasks: what runs (a script, an export, a backup, a saved profile, a schema snapshot), on which
+//! Scheduled tasks: what runs (a script, an export, a backup, a saved profile, a schema snapshot, a schema comparison), on which
 //! connection, when, and where its files go. Pure: the times are computed here, the runs in
 //! `super`.
 
@@ -34,6 +34,10 @@ pub enum Task {
     /// Takes a snapshot of the structure of a schema for its history, if it changed since the
     /// last one. Needs no folder.
     Snapshot { schema: String },
+    /// Compares the two schemas of a saved comparison profile and records the run as failed
+    /// when they differ, so that the list of tasks shows it. Needs no folder. As for a
+    /// profile, the task's `connection_id` and `database` are the profile's source.
+    Compare { compare_id: Uuid },
 }
 
 /// The formats of a scheduled export.
@@ -125,6 +129,10 @@ pub struct Run {
     /// Started with "Run now".
     #[serde(default)]
     pub manual: bool,
+    /// A comparison that failed by finding differences, not by an error: trying again would
+    /// find the same, so it is not retried.
+    #[serde(default)]
+    pub drift: bool,
 }
 
 impl Schedule {
@@ -159,6 +167,9 @@ impl Schedule {
             }
             Task::Snapshot { schema } if schema.trim().is_empty() => {
                 Some("choose the schema to take snapshots of".to_owned())
+            }
+            Task::Compare { compare_id } if compare_id.is_nil() => {
+                Some("choose the comparison profile to run".to_owned())
             }
             Task::Export { .. } | Task::Backup { .. } if self.folder.is_none() => {
                 Some("choose the folder its files go to".to_owned())
@@ -460,6 +471,20 @@ mod tests {
             schema: " ".to_owned(),
         };
         assert!(s.problem().unwrap().contains("schema"));
+    }
+
+    #[test]
+    fn a_comparison_needs_a_profile_and_no_folder() {
+        let mut s = schedule(Repeat::Day, "07:00", "");
+        s.folder = None;
+        s.task = Task::Compare {
+            compare_id: Uuid::new_v4(),
+        };
+        assert_eq!(s.problem(), None);
+        s.task = Task::Compare {
+            compare_id: Uuid::nil(),
+        };
+        assert!(s.problem().unwrap().contains("comparison"));
     }
 
     #[test]

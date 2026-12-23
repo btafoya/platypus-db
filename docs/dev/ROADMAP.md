@@ -131,6 +131,8 @@ blocco cade.
 | S — Collaudo finale | ✅ fatto (P1 in parte: inventario, giro per aree, tutti i database, percorsi da utente, secondo giro, aggiornamento dei dati; P2: revisione di sicurezza, prestazioni) |
 | T — Revisione UX | ✅ completato |
 | U — Esportazione delle connessioni | ✅ completato |
+| V — Gestione dei database | 🔒 Claude · claude/database-management-ui-plan-qwwh7w · 2026-11-17 |
+| W — Confronto schemi e sincronizzazione dati | 🔒 Claude · claude/database-management-ui-plan-qwwh7w · 2026-12-23 |
 | Progetti (spazi di lavoro) | ✅ fatto (parte B) |
 
 ### Gruppo A — Modifica dei dati
@@ -1476,6 +1478,140 @@ i comandi Tauri relativi, la UI di esportazione e il flusso "Importa le connessi
 | ✅ 🆕 All'importazione, *sostituire* una connessione già presente (stesso server, database e utente) invece di aggiungerne una seconda | P2 | D |
 | ✅ 🆕 Le password dei salti SSH intermedi (jump host) nel file cifrato | P3 | N |
 
+### Gruppo V — Gestione dei database (Database Manager)
+
+**Stato: in corso.** Fatto: contratto nel core (`DatabaseInfo`, `DatabaseSpec`, `DatabaseChange`,
+`database_details`, capacità `database_admin`), le istruzioni per PostgreSQL, MySQL, SQL Server
+e ClickHouse in `platypus_sql::databases`, `database_details` nei quattro driver, i comandi
+Tauri, la vista "Databases" nella scheda Admin (elenco, crea, modifica, elimina con nome da
+scrivere, anteprima SQL) e la matrice dei permessi per database. Provato su server veri:
+PostgreSQL 16 (conformance completa, 91 test) e MySQL 8.0 (`manages_databases`). **Da provare**
+(serve Docker e Windows): conformance su SQL Server, ClickHouse e MariaDB, lo scenario E2E
+`admin-databases-postgres` e la matrice dei permessi su MySQL, SQL Server e ClickHouse. Da fare:
+Oracle, i database su file e i driver P3. Una scheda per connessione (la scheda Admin, che già
+ospita Utenti e ruoli) con due pannelli:
+**Database** (creare, modificare, eliminare) e **Utenti e ruoli** (quelli del gruppo J)
+con una matrice dei permessi. Oggi `Connection::databases()` elenca i database e il
+gruppo J gestisce utenti, ruoli e privilegi (`principals`, `principal_privileges`, capacità
+`security`), ma non si può creare, modificare o eliminare un database dall'app.
+
+**Decisioni prese.**
+- **Driver della prima versione:** PostgreSQL, MySQL/MariaDB, SQL Server, Oracle, ClickHouse.
+  I database su file (SQLite, DuckDB, libSQL) solo crea/elimina file. Mongo, Redis, Cassandra e
+  Search restano fuori (funzionalità P3). Le azioni non supportate si nascondono con una capacità
+  `database_admin`.
+- **Posizione:** una vista "Databases" nella scheda Admin esistente, con lo stile e i
+  componenti di `admin/` (`admin.css`, `AdminSplit`); gli Utenti restano dove sono.
+- **Sicurezza:** ogni modifica ha l'anteprima SQL; l'eliminazione richiede di scrivere il nome del
+  database; valgono le protezioni di sola lettura e produzione del gruppo L.
+- **Permessi:** matrice di caselle (utente o ruolo, ambito server/database/schema/tabella,
+  privilegi in griglia); le modifiche diventano GRANT/REVOKE per differenza, con anteprima SQL.
+
+**Prima di scrivere codice** si controlla cosa esiste già in `platypus-core` (`security.rs`,
+`GrantTarget`, `PrincipalSpec`) e in `platypus-sql`, e sui branch degli altri gruppi, per non
+duplicare tipi o metodi.
+
+**Area:** `crates/platypus-core/` (nuovo modulo `databases`), `crates/platypus-sql/`
+(generazione di CREATE/ALTER/DROP DATABASE e di GRANT/REVOKE per differenza), i driver
+`platypus-driver-{pg,mysql,mssql,oracle,clickhouse}`, `platypus-conformance`, i comandi Tauri,
+`apps/desktop/src/manager/` (nuova) e `apps/desktop/src/admin/` (Utenti spostato)
+**Dipende da:** J (utenti e privilegi), L (protezioni); nessun gruppo aperto
+
+| Funzionalità | Prio | Origine |
+|---|---|---|
+| **Contratto nel core**: tipi `DatabaseMeta`, `DatabaseSpec`, schema delle opzioni per driver; metodi `Connection` con default `Unsupported`: `database_details`, `create_database`, `alter_database`, `drop_database`, ciascuno con la sua versione `*_sql` per l'anteprima; capacità `database_admin` | P1 | D |
+| **PostgreSQL** come driver di riferimento: crea, modifica (nome, proprietario, encoding, collation, template, limite di connessioni), elimina (con chiusura delle sessioni), dettagli e dimensione | P1 | D |
+| **Scheda "Gestione"**: barra con Nuovo, Modifica, Elimina, Aggiorna; elenco dei database con dettagli; apertura dal menu della connessione e dalla palette dei comandi | P1 | D |
+| **Finestra del database** generata dallo schema delle opzioni del driver, con schede Generale e Anteprima SQL | P1 | D |
+| **Eliminazione sicura**: scrivere il nome del database, elenco di ciò che dipende (sessioni aperte), blocco su connessioni di sola lettura | P1 | L |
+| **MySQL/MariaDB**: crea, modifica (charset, collation), elimina | P1 | D |
+| **Pannello Utenti e ruoli** dentro la scheda: riuso di `Users.tsx` e `UserDialogs.tsx` senza duplicarli; aggiornamento degli scenari E2E degli utenti | P1 | J |
+| **Matrice dei permessi**: scelta di utente/ruolo e ambito, griglia di caselle, differenza in GRANT/REVOKE, anteprima SQL, applicazione con conferma; mostra solo i privilegi che esistono per l'ambito e il motore | P1 | D |
+| **SQL Server**: crea, modifica (collation, recovery model), elimina | P2 | D |
+| ⛔ **Oracle**: "database" come schema/utente o PDB, con testi dell'interfaccia adatti | P2 | D |
+| **ClickHouse**: crea, modifica (engine, comment), elimina | P2 | D |
+| ⛔ **Database su file** (SQLite, DuckDB, libSQL): crea ed elimina il file, con conferma (scartato: un file nuovo si crea già dal dialog della connessione) | P2 | D |
+| **Vista dei permessi "per database" e "per utente"** nella matrice | P2 | N |
+| **Conformance**: crea → modifica → elimina e grant → revoke su ogni driver con i container Docker | P1 | P |
+| **Scenari E2E** corposi: crea, modifica, elimina con nome sbagliato (errore), grant e revoke dalla matrice, connessione di sola lettura che blocca, driver non supportato senza la scheda | P1 | P |
+| **SQL Server, ClickHouse e MariaDB provati con Docker**: conformance di `manages_databases`, matrice dei permessi (mappatura dei privilegi di database di SQL Server) e scenario E2E `admin-databases-postgres` (scritti, mai eseguiti) | P2 | P |
+| ✅ **Copia di un database** (stesso server) e **rinomina** dove il motore lo permette | P3 | N |
+| **MongoDB, Redis, Cassandra, Search**: gestione dei database/keyspace/indici con le stesse finestre | P3 | N |
+| Documentazione: [FEATURES.md](../user/FEATURES.md), `EXTENDING.md` (come un driver espone `database_admin`) | P2 | P |
+
+### Gruppo W — Confronto schemi e sincronizzazione dati (stile Navicat)
+
+**Stato: in corso.** Fatto: oggetti confrontati (viste, viste materializzate, routine, trigger,
+sequenze: `platypus_schema::object_compare`, comandi `compare_schema_changes` e `schema_script`),
+dialog di confronto a elenco con definizioni affiancate, anteprima e *Apply to target…*, scelta della
+chiave, mappatura e colonne escluse nel confronto dati, applicazione in una transazione con rollback,
+*Sync data with…* per uno schema intero. Provato su server veri: PostgreSQL 16 (confronto, applica,
+riconfronto per ogni tipo di oggetto; sincronizzazione dati), MySQL 8.0 (oggetti), SQLite e DuckDB.
+**Da provare** (serve Docker e Windows): SQL Server, Oracle e MariaDB (scritti, mai eseguiti), gli
+scenari E2E `schema-compare-checklist-sqlite` e `data-sync-postgres`, la sincronizzazione dei dati su
+MySQL e gli altri. Limiti noti: le righe di una tabella che punta a se stessa restano in ordine di
+chiave (c'è un avviso); un cambio di tipo di colonna in una vista non si rileva; i controlli di
+produzione e di UPDATE/DELETE senza WHERE sono solo nel frontend, come per `apply_table_script`.
+Fatti anche i P3 tranne il confronto tra database di tipo diverso e la verifica con Docker (SQL Server, Oracle, MariaDB). Il confronto schemi (`platypus-schema/src/compare.rs`, *Compare with…*) e il confronto
+dati (`platypus_transfer::compare`, *Compare data with…*) esistono già (gruppo I). Questo gruppo
+chiude i vuoti rispetto a *Structure Synchronization* e *Data Synchronization* di Navicat.
+Oggi il confronto schemi vede solo le tabelle (viste, routine, trigger e sequenze no), mostra solo
+uno script che si apre nell'editor della destinazione, senza elenco delle differenze da spuntare e
+senza applicarlo dal dialog; il confronto dati lavora su una sola coppia di tabelle, con chiave
+primaria o unica, e produce uno script da aprire nell'editor.
+
+**Decisioni prese.**
+- **Oggetti confrontati oltre alle tabelle:** viste (anche materializzate), routine (funzioni e
+  procedure), trigger e sequenze.
+- **Database:** gli stessi dei form di creazione oggetti (`ObjectFormDialog`): PostgreSQL,
+  MySQL/MariaDB, SQLite, SQL Server, Oracle, DuckDB.
+- **Risultato:** elenco di differenze con caselle (nuovo, cambiato, solo nella destinazione) e
+  definizione di origine e destinazione affiancate; l'anteprima dello script segue le caselle; lo
+  script si apre nell'editor oppure si applica dal dialog, con conferma.
+- **Sincronizzazione dati:** applicazione diretta in una transazione con ripristino in caso di
+  errore, scelta della chiave di abbinamento e mappatura delle colonne, sincronizzazione di uno
+  schema intero in una sola esecuzione.
+- **Fuori da questo giro:** profili di confronto salvati e pianificazione (P3 sotto).
+
+**Prima di scrivere codice** si controlla cosa riusare di `platypus-schema` (`compare`, `diff`,
+`ddl`, `create_object`, `objects`), di `Connection::object_ddl`/`objects_ddl` e di
+`platypus_transfer::compare`, e che non esista già su `main` o sui branch degli altri gruppi.
+
+**Area:** `crates/platypus-schema/` (modello e confronto degli oggetti), `crates/platypus-transfer/`
+(confronto dati, applicazione), i comandi Tauri, `apps/desktop/src/schema/` (`CompareDialog`,
+`DataCompareDialog`) e le sezioni di `crates/platypus-conformance`
+**Dipende da:** I (confronto esistente), L (protezioni di sola lettura e produzione); nessun
+gruppo aperto
+
+| Funzionalità | Prio | Origine |
+|---|---|---|
+| ✅ **Modello degli oggetti** in `platypus-schema`: viste, routine, trigger e sequenze letti per dialetto dal catalogo (riuso di `object_ddl`) e confrontati con il testo normalizzato (spazi, virgolette, maiuscole delle parole chiave), con il testo originale accanto | P1 | D |
+| ✅ **Elenco delle differenze**: `compare` restituisce una lista di modifiche (oggetto, tipo, definizione di origine e di destinazione, frammento di script) invece di un solo script; lo script si compone dalle modifiche scelte | P1 | D |
+| ✅ **Ordine per dipendenze**: sequenze, tabelle, viste, routine, trigger; eliminazioni in ordine inverso; dipendenze circolari segnalate, non indovinate | P1 | D |
+| ✅ **Script per dialetto**: `CREATE OR REPLACE` dove il database lo permette, elimina e ricrea dove no (vincoli del form di creazione: sequenze solo su MariaDB per MySQL, `CREATE OR REPLACE TRIGGER` di PostgreSQL dalla 14, funzione `<trigger>_fn`) | P1 | D |
+| ✅ **Dialog di confronto rifatto**: albero per tipo di oggetto con caselle, definizione di origine e destinazione affiancate, anteprima dello script che segue le caselle | P1 | D |
+| ✅ **Applica dal dialog**: pulsante accanto a "Open in editor"; esegue gli statement uno a uno, si ferma al primo errore e dice quale; bloccato su connessioni di sola lettura, con le protezioni di produzione e conferma scritta per le eliminazioni | P1 | L |
+| ✅ **Sincronizzazione dati con applicazione diretta**: INSERT, UPDATE e DELETE sulla destinazione in una transazione, con anteprima e ripristino se un statement fallisce; stesse protezioni dell'editor | P1 | D |
+| ✅ **Scelta della chiave** di abbinamento (non solo PK) e **mappatura delle colonne** con nomi diversi; colonne escluse dal confronto | P2 | D |
+| ✅ **Sincronizzazione di uno schema intero**: tabelle abbinate per nome, riepilogo per tabella (uguali, cambiate, solo nell'origine, solo nella destinazione), caselle per scegliere quali sincronizzare, esecuzione nell'ordine delle FK, esito per tabella; le tabelle oltre il limite di 500.000 righe sono saltate e il riepilogo lo dice | P2 | D |
+| **Conformance**: per ogni driver confronta, applica e confronta di nuovo senza più differenze, per ogni tipo di oggetto e per la sincronizzazione dati | P1 | P |
+| **Scenari E2E** corposi: spuntare e togliere differenze, applicare, errore a metà (script fermo e messaggio), sola lettura, sincronizzazione di uno schema, ripristino della transazione | P1 | P |
+| ✅ Chiavi esterne, indici e vincoli CHECK delle tabelle già coperti restano com'erano; **colonna rinominata** riconosciuta (stesso tipo e posizione) invece di eliminata e aggiunta, con conferma | P3 | N |
+| ✅ **Righe di una tabella autoreferente** ordinate per dipendenza (INSERT genitori per primi, DELETE figli per primi) nella sincronizzazione dati, invece dell'avviso | P3 | N |
+| ✅ **Cambio di tipo di colonna in una vista** riconosciuto nel confronto (oggi solo il testo del DDL) | P3 | N |
+| ✅ **Controlli lato backend** per `apply_data_sync` e `apply_table_script`: produzione e UPDATE/DELETE senza WHERE oggi sono solo nel frontend | P3 | L |
+| **SQL Server, Oracle e MariaDB provati con Docker**: confronto oggetti e sincronizzazione dati, conformance e scenari E2E (scritti, mai eseguiti) | P2 | P |
+| ✅ **Profili di confronto salvati** (origine, destinazione, oggetti scelti) e riesecuzione con un clic | P3 | D |
+| ✅ **Confronto pianificato** con avviso se compaiono differenze (schede di pianificazione del gruppo J) | P3 | N |
+| **Tra database di tipo diverso** (es. PostgreSQL → MySQL) con la traduzione dei tipi | P3 | N |
+| ✅ Documentazione: [FEATURES.md](../user/FEATURES.md); `EXTENDING.md` (come un driver espone i suoi oggetti al confronto) | P2 | P |
+
+**Rischi.** *Normalizzazione:* i database riformattano diversamente il testo di viste e routine,
+quindi il rischio principale sono i falsi "cambiato": si confronta il testo normalizzato e si mostra
+quello originale. *Dipendenze:* le viste dipendono da altre viste e da routine, e l'ordine dello
+script deve essere giusto. *Applicazione in produzione:* è una capacità nuova, dietro le protezioni
+esistenti e con conferma scritta per le eliminazioni.
+
 ---
 
 ## 3. Mappa dei conflitti
@@ -1486,9 +1622,10 @@ della fase 0 (un'API piccola), non la condivisione del file.
 | Area condivisa | Gruppi | Contratto |
 |---|---|---|
 | `DataGrid.tsx` | A, B, M | 0.4: estensioni della griglia |
-| Trait `Connection` | C, E, G, J | 0.6: capacità opzionali |
-| `platypus-sql` | A, D, H, I, L | 0.5: `Dialect` e moduli separati |
-| `App.tsx`, tab | C, E, I, J, K | 0.3: registro dei tipi di tab |
+| Trait `Connection` | C, E, G, J, V | 0.6: capacità opzionali |
+| `platypus-sql` | A, D, H, I, L, V | 0.5: `Dialect` e moduli separati |
+| `platypus-schema`, `platypus-transfer` (confronto) | I, W | Il confronto restituisce una lista di modifiche; il vecchio script si compone da quella |
+| `App.tsx`, tab | C, E, I, J, K, V | 0.3: registro dei tipi di tab |
 | Menu e scorciatoie | tutti | 0.2: registro delle azioni |
 | `ConnectionDialog.tsx` | F, G | Sezioni per driver registrabili |
 | `platypus-store` (connessioni, segreti, cronologia) | F, N, Q, U | API pubblica dello store; il formato dei file cambia solo con una migrazione |
@@ -1511,6 +1648,8 @@ dell'ondata.
 | **5** | **R** | Revisione grafica di tutta l'app, a funzionalità finite | v1.0 | In attesa |
 | **6** | **S** | Collaudo finale di tutta l'app, dopo la revisione grafica | v1.0 | In attesa |
 | **7** | **T**, **U** in parallelo | Revisione dell'usabilità sezione per sezione; esportazione delle connessioni | v1.0 | Da fare |
+| **8** | **V** | Gestione dei database e dei permessi in stile Navicat | v1.1 | Da fare |
+| **9** | **W** | Confronto schemi e sincronizzazione dati in stile Navicat | v1.1 | Da fare |
 
 Per ogni gruppo, la Definition of Done segue quella dell'MVP:
 - test di conformance o E2E per ciò che è stato aggiunto;

@@ -12,9 +12,12 @@ pub mod backup;
 pub mod catalog;
 pub mod cell_files;
 pub mod cli;
+pub mod compare_profiles;
 pub mod connections;
 pub mod dashboards;
 pub mod data;
+pub mod databases;
+pub mod datasync;
 pub mod debugger;
 pub mod diagnostics;
 pub mod drivers;
@@ -56,6 +59,7 @@ pub mod vault;
 pub mod vendor;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -451,6 +455,31 @@ impl AppState {
         }
     }
 
+    /// Fails when the session's connection is a production one and the page did not pass
+    /// `confirmed`, which says its dialog showed the user the statements and they agreed. The
+    /// message names the statements that change every row of a table (`UPDATE` or `DELETE`
+    /// without `WHERE`). Other connections are not asked.
+    fn confirmed_on_production(
+        &self,
+        session_id: u64,
+        statements: &[String],
+        confirmed: bool,
+    ) -> CommandResult<()> {
+        if confirmed {
+            return Ok(());
+        }
+        let production = self.name_if(session_id, |c| {
+            c.connection_type == Some(platypus_store::ConnectionType::Prod)
+        })?;
+        match production {
+            Some(name) => Err(CommandError::new(
+                "confirmation_required",
+                unconfirmed_message(&name, statements, self.dialect(session_id)?),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Fails when the session's connection is read-only and `sql` may change something:
     /// only statements that read run there.
     fn may_run(&self, session_id: u64, sql: &str) -> CommandResult<()> {
@@ -491,6 +520,30 @@ where
     let value = result?;
     restored?;
     Ok(value)
+}
+
+/// The refusal of statements on a production connection that the user did not confirm.
+fn unconfirmed_message(
+    name: &str,
+    statements: &[String],
+    dialect: platypus_sql::Dialect,
+) -> String {
+    let unfiltered: Vec<&str> = statements
+        .iter()
+        .filter(|s| !platypus_sql::analyze(s, dialect).unfiltered.is_empty())
+        .map(|s| s.lines().next().unwrap_or_default())
+        .collect();
+    let mut message =
+        format!("{name} is a production connection: confirm the changes before they run");
+    if !unfiltered.is_empty() {
+        let _ = write!(
+            message,
+            "; {} statement(s) change every row of a table: {}",
+            unfiltered.len(),
+            unfiltered.join("; ")
+        );
+    }
+    message
 }
 
 fn read_only_error(name: &str) -> CommandError {
@@ -593,6 +646,24 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unconfirmed_change_on_production_names_the_statements_without_where() {
+        use platypus_sql::Dialect;
+        let statements = vec![
+            "UPDATE accounts SET balance = 0".to_owned(),
+            "DELETE FROM accounts WHERE id = 1".to_owned(),
+            "DELETE FROM log".to_owned(),
+        ];
+        let m = unconfirmed_message("prod", &statements, Dialect::Postgres);
+        assert!(m.starts_with("prod is a production connection"), "{m}");
+        assert!(m.contains("2 statement(s) change every row"), "{m}");
+        assert!(m.contains("UPDATE accounts SET balance = 0"), "{m}");
+        assert!(m.contains("DELETE FROM log"), "{m}");
+        assert!(!m.contains("id = 1"), "{m}");
+        let filtered = unconfirmed_message("prod", &statements[1..2], Dialect::Postgres);
+        assert!(!filtered.contains("every row"), "{filtered}");
+    }
+
     use super::*;
     use platypus_store::{MemorySecrets, PasswordUpdate, Restrictions, SavedConnection};
 

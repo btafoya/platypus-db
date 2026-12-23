@@ -13,7 +13,9 @@ mod json;
 pub mod migrate;
 pub mod s3;
 pub mod script;
+mod self_ref;
 pub mod snapshot;
+pub mod sync;
 mod text;
 
 use std::fs::File;

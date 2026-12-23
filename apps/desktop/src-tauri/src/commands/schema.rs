@@ -43,7 +43,7 @@ impl DesignScript {
 
 /// The dialect shared by two sessions, or `different_databases` with `message` when they are
 /// databases of different kinds: schemas and tables are compared only between the same kind.
-fn shared_dialect(
+pub(super) fn shared_dialect(
     state: &AppState,
     source_session: u64,
     target_session: u64,
@@ -73,7 +73,7 @@ pub fn table_script(
     Ok(DesignScript::new(dialect, script))
 }
 
-/// A script from [`compare_schemas`] as the text of a Flyway migration or a Liquibase changelog.
+/// A script from [`schema_script`] as the text of a Flyway migration or a Liquibase changelog.
 #[tauri::command]
 #[must_use]
 pub fn schema_changelog(
@@ -113,14 +113,26 @@ pub fn object_form_sql(
         .map_err(|e| CommandError::new("invalid_form", e))
 }
 
-/// Runs a script from [`table_script`] on the session and commits it (see [`one_off`]).
+/// Runs a script from [`table_script`] on the session and commits it (see [`one_off`]). A
+/// production connection refuses it unless `confirmed`: the dialog says so once it showed the
+/// script.
+///
+/// `confirmed` is a guard against a caller that forgets to show the statements first, not an
+/// authentication: the webview is trusted, so it can set the flag itself.
 #[tauri::command]
 pub async fn apply_table_script(
     state: State<'_, AppState>,
     session_id: u64,
     script: Script,
+    confirmed: bool,
 ) -> CommandResult<()> {
     state.writable(session_id)?;
+    let all: Vec<String> = [&script.before, &script.statements, &script.after]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    state.confirmed_on_production(session_id, &all, confirmed)?;
     let conn = state.live(session_id).await?;
     one_off(&conn, async {
         platypus_schema::apply(conn.as_ref(), &script)
@@ -171,15 +183,48 @@ pub async fn lint_schema(
     Ok(platypus_schema::lint(dialect, &schema, &tables))
 }
 
-/// The script that makes `target_schema` on the target session like `source_schema` on the
-/// source session, in the target's dialect.
+/// What differs between `source_schema` on the source session and `target_schema` on the
+/// target session: tables, views, routines, triggers and sequences, with their definitions.
+/// `detect_renames` (off when missing) turns a column that looks renamed into a rename.
 #[tauri::command]
-pub async fn compare_schemas(
+pub async fn compare_schema_changes(
     state: State<'_, AppState>,
     source_session: u64,
     source_schema: String,
     target_session: u64,
     target_schema: String,
+    detect_renames: Option<bool>,
+) -> CommandResult<platypus_schema::SchemaChanges> {
+    let dialect = shared_dialect(
+        &state,
+        source_session,
+        target_session,
+        "Schemas can be compared only between databases of the same kind.",
+    )?;
+    let source = state.live(source_session).await?;
+    let target = state.live(target_session).await?;
+    Ok(platypus_schema::compare_changes(
+        source.as_ref(),
+        target.as_ref(),
+        dialect,
+        &source_schema,
+        &target_schema,
+        detect_renames.unwrap_or(false),
+    )
+    .await?)
+}
+
+/// The script that makes only the differences in `selected` (ids from
+/// [`compare_schema_changes`]) on the target like the source.
+#[tauri::command]
+pub async fn schema_script(
+    state: State<'_, AppState>,
+    source_session: u64,
+    source_schema: String,
+    target_session: u64,
+    target_schema: String,
+    selected: Vec<String>,
+    detect_renames: Option<bool>,
 ) -> CommandResult<DesignScript> {
     let dialect = shared_dialect(
         &state,
@@ -189,11 +234,16 @@ pub async fn compare_schemas(
     )?;
     let source = state.live(source_session).await?;
     let target = state.live(target_session).await?;
-    let wanted = platypus_schema::load_designs(source.as_ref(), dialect, &source_schema).await?;
-    let current = platypus_schema::load_designs(target.as_ref(), dialect, &target_schema).await?;
-    let script =
-        platypus_schema::compare(dialect, &target_schema, &source_schema, &wanted, &current)
-            .map_err(|e| CommandError::new("invalid_design", e))?;
+    let script = platypus_schema::schema_script(
+        source.as_ref(),
+        target.as_ref(),
+        dialect,
+        &source_schema,
+        &target_schema,
+        &selected,
+        detect_renames.unwrap_or(false),
+    )
+    .await?;
     Ok(DesignScript::new(dialect, script))
 }
 

@@ -23,6 +23,8 @@ const TEMPLATES = [
   msg("The type {type} differs from the one compared with: change it by hand."),
   msg("The system versioning of {table} differs and cannot be changed in place: create the table again by hand."),
   msg("The table options of {table} (engine, character set, partitioning, versioning) differ and cannot be changed in place: change them by hand."),
+  msg("Column {column} of {table} is detected as a rename of {from}: check it. If it is a new column, drop the old one and add the new one by hand."),
+  msg("The column {column} of {view} changes its type ({old} to {new}): PostgreSQL cannot do that in place."),
   msg("A disabled (NOCHECK) constraint of {table} has no name of its own: it is created enabled; disable it by hand."),
 ];
 

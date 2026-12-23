@@ -165,12 +165,38 @@ impl Scheduler {
             .map(|s| s.name.clone())
     }
 
+    /// The name of a task that runs the comparison profile `id`, if there is one.
+    pub fn using_compare(&self, id: Uuid) -> Option<String> {
+        lock(&self.saved)
+            .schedules
+            .iter()
+            .find(|s| matches!(s.task, plan::Task::Compare { compare_id } if compare_id == id))
+            .map(|s| s.name.clone())
+    }
+
     /// Gives the tasks that run the profile `id` its first connection and database.
     pub fn follow_profile(&self, id: Uuid, (connection_id, database): (Uuid, Option<String>)) {
         let mut saved = lock(&self.saved);
         let mut changed = false;
         for s in &mut saved.schedules {
             if matches!(s.task, plan::Task::Profile { profile_id } if profile_id == id)
+                && (s.connection_id, &s.database) != (connection_id, &database)
+            {
+                (s.connection_id, s.database) = (connection_id, database.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.write(&saved);
+        }
+    }
+
+    /// Gives the tasks that run the comparison profile `id` its source connection and database.
+    pub fn follow_compare(&self, id: Uuid, (connection_id, database): (Uuid, Option<String>)) {
+        let mut saved = lock(&self.saved);
+        let mut changed = false;
+        for s in &mut saved.schedules {
+            if matches!(s.task, plan::Task::Compare { compare_id } if compare_id == id)
                 && (s.connection_id, &s.database) != (connection_id, &database)
             {
                 (s.connection_id, s.database) = (connection_id, database.clone());
@@ -227,14 +253,15 @@ impl Scheduler {
     }
 
     /// Records `run` of `schedule`, which ran as try `attempt`: a failed run at its time is
-    /// tried again `retry_minutes` later, up to `retries` times.
+    /// tried again `retry_minutes` later, up to `retries` times (but not a drift: see
+    /// [`Run::drift`]).
     pub fn finish(&self, schedule: &Schedule, run: Run) {
         lock(&self.running).remove(&schedule.id);
         let mut saved = lock(&self.saved);
         if !saved.schedules.iter().any(|s| s.id == schedule.id) {
             return;
         }
-        if !run.ok && !run.manual && run.attempt <= schedule.retries {
+        if !run.ok && !run.manual && !run.drift && run.attempt <= schedule.retries {
             let at = run.finished + Duration::minutes(i64::from(schedule.retry_minutes.max(1)));
             saved.retry.insert(schedule.id, (at, run.attempt + 1));
         } else {
@@ -287,6 +314,7 @@ mod tests {
             file: None,
             attempt,
             manual: false,
+            drift: false,
         }
     }
 
@@ -344,6 +372,25 @@ mod tests {
         assert_eq!(scheduler.list()[0].next, Some(utc("2026-11-11T07:00:00Z")));
         assert_eq!(scheduler.list()[0].runs.len(), 2);
         assert!(!scheduler.list()[0].runs[0].ok);
+    }
+
+    #[test]
+    fn a_drift_is_a_failed_run_that_is_not_tried_again() {
+        let scheduler = Scheduler::open(None);
+        let s = schedule(3);
+        scheduler
+            .put(s.clone(), utc("2026-11-10T06:00:00Z"))
+            .unwrap();
+        let (due, attempt) = scheduler.take_due(utc("2026-11-10T07:00:00Z")).remove(0);
+        assert!(scheduler.begin(due.id));
+        let drift = Run {
+            drift: true,
+            ..run(utc("2026-11-10T07:00:05Z"), false, attempt)
+        };
+        scheduler.finish(&due, drift);
+        let view = &scheduler.list()[0];
+        assert_eq!(view.next, Some(utc("2026-11-11T07:00:00Z")), "no retry");
+        assert!(!view.runs[0].ok && view.runs[0].drift);
     }
 
     #[test]

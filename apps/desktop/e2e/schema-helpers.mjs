@@ -35,7 +35,7 @@ export async function lab(page, dir, key) {
       const design = structuredClone(original);
       change(design);
       const made = await this.script(original, design);
-      const r = await invoke(page, "apply_table_script", { sessionId: sid, script: made.script });
+      const r = await invoke(page, "apply_table_script", { sessionId: sid, script: made.script, confirmed: true });
       return { sql: made.sql, warnings: made.script.warnings, error: r.err ?? null };
     },
   };
