@@ -127,6 +127,16 @@ pub(super) fn create_plan(
         existing.is_some_and(|old| !replaces_in_place(dialect, schemas, source, old));
     let (replace, text) = definition(dialect, source.kind, &text, cannot_replace);
     let mut plan = Plan::default();
+    if let Some((column, old, new)) = existing
+        .filter(|_| dialect == Dialect::Postgres && source.kind == ObjectKind::View)
+        .and_then(|old| changed_column_type(schemas, source, old))
+    {
+        plan.warnings.push(format!(
+            "The column {column} of {} changes its type ({old} to {new}): PostgreSQL cannot \
+             do that in place.",
+            source.name
+        ));
+    }
     if cannot_replace {
         plan.warnings.push(format!(
             "{} cannot be replaced in place (its columns or signature change): it is dropped and \
@@ -151,6 +161,32 @@ pub(super) fn create_plan(
     Ok(plan)
 }
 
+/// A column of the view `source` (its name, the type on the target, the type on the source)
+/// that `target` has with another type, when the catalog told both lists of columns.
+pub(super) fn changed_column_type(
+    schemas: Schemas<'_>,
+    source: &ObjectDef,
+    target: &ObjectDef,
+) -> Option<(String, String, String)> {
+    let (from, to) = (source.columns.as_ref()?, target.columns.as_ref()?);
+    let key = |schema: &str, ty: &str| {
+        let ty = ty.to_lowercase();
+        let schema = schema.to_lowercase();
+        ty.replace(&format!("\"{schema}\"."), "")
+            .replace(&format!("{schema}."), "")
+    };
+    from.iter().find_map(|new| {
+        let old = to.iter().find(|c| c.name == new.name)?;
+        (key(schemas.source, &new.data_type) != key(schemas.target, &old.data_type)).then(|| {
+            (
+                new.name.clone(),
+                old.data_type.clone(),
+                new.data_type.clone(),
+            )
+        })
+    })
+}
+
 fn rewritten_warning(schemas: Schemas<'_>) -> String {
     format!(
         "References to the schema {} are written as {}.",
@@ -172,13 +208,15 @@ fn replaces_in_place(
     }
     match source.kind {
         ObjectKind::View => {
-            match (
+            let names = match (
                 view_columns(dialect, &old.ddl),
                 view_columns(dialect, &source.ddl),
             ) {
                 (Some(old), Some(new)) => new.starts_with(&old),
                 _ => false,
-            }
+            };
+            // A column that changes type cannot be replaced either.
+            names && changed_column_type(schemas, source, old).is_none()
         }
         ObjectKind::Function | ObjectKind::Procedure => {
             routine_signature(dialect, schemas.target, &old.ddl)
@@ -432,6 +470,7 @@ mod tests {
             name: name.to_owned(),
             parent: parent.map(str::to_owned),
             ddl: ddl.to_owned(),
+            columns: None,
         }
     }
 

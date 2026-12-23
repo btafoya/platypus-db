@@ -9,6 +9,7 @@ fn def(kind: ObjectKind, name: &str, parent: Option<&str>, ddl: &str) -> ObjectD
         name: name.to_owned(),
         parent: parent.map(str::to_owned),
         ddl: ddl.to_owned(),
+        columns: None,
     }
 }
 
@@ -475,6 +476,93 @@ fn a_postgres_view_that_loses_or_reorders_a_column_is_dropped_first() {
             change.warnings
         );
     }
+}
+
+fn with_columns(mut def: ObjectDef, columns: &[(&str, &str)]) -> ObjectDef {
+    def.columns = Some(
+        columns
+            .iter()
+            .map(|(name, ty)| ViewColumn {
+                name: (*name).to_owned(),
+                data_type: (*ty).to_owned(),
+            })
+            .collect(),
+    );
+    def
+}
+
+#[test]
+fn a_view_whose_column_changes_type_is_a_change_even_when_its_text_is_the_same() {
+    let text =
+        |schema: &str| format!("CREATE OR REPLACE VIEW {schema}.v AS\n SELECT t.a FROM {schema}.t");
+    let view = |schema: &str, ty: &str| {
+        with_columns(
+            def(ObjectKind::View, "v", None, &text(schema)),
+            &[("a", ty)],
+        )
+    };
+    for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+        let planned = plan_objects(
+            dialect,
+            SCHEMAS,
+            &[view("src", "bigint")],
+            &[view("dst", "integer")],
+        );
+        assert_eq!(planned.len(), 1, "{dialect:?}");
+    }
+    // The same types, or a type that only names its own schema, are no change.
+    let same = plan_objects(
+        Dialect::Postgres,
+        SCHEMAS,
+        &[view("src", "src.mood")],
+        &[view("dst", "dst.mood")],
+    );
+    assert!(same.is_empty());
+    // Without the columns the text decides, as before.
+    let unknown = plan_objects(
+        Dialect::Postgres,
+        SCHEMAS,
+        &[def(ObjectKind::View, "v", None, &text("src"))],
+        &[view("dst", "integer")],
+    );
+    assert!(unknown.is_empty());
+}
+
+#[test]
+fn a_postgres_view_that_changes_a_column_type_is_dropped_first_with_a_warning() {
+    let source = with_columns(
+        def(
+            ObjectKind::View,
+            "v",
+            None,
+            "CREATE OR REPLACE VIEW src.v AS\n SELECT t.a FROM src.t",
+        ),
+        &[("a", "bigint")],
+    );
+    let target = with_columns(
+        def(
+            ObjectKind::View,
+            "v",
+            None,
+            "CREATE OR REPLACE VIEW dst.v AS\n SELECT t.a FROM dst.t",
+        ),
+        &[("a", "integer")],
+    );
+    let change = changed_statements(Dialect::Postgres, source.clone(), target.clone());
+    assert_eq!(change.statements[0], "DROP VIEW IF EXISTS dst.v");
+    assert!(change.statements[1].starts_with("CREATE OR REPLACE VIEW dst.v"));
+    assert!(
+        change
+            .warnings
+            .iter()
+            .any(|w| w.contains("integer to bigint")),
+        "{:?}",
+        change.warnings
+    );
+    assert!(change.warnings.iter().any(|w| w.contains("recreated")));
+    // MySQL replaces a view whatever its column types.
+    let change = changed_statements(Dialect::MySql, source, target);
+    assert_eq!(change.statements.len(), 1);
 }
 
 #[test]

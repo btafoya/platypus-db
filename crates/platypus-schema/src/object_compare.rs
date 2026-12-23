@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ddl::warn_one_by_one;
 use crate::{Script, TableDesign, compare, load_designs};
-use statements::{Plan, Schemas, create_plan, drop_plan, same_sequence, supported};
+use statements::{
+    Plan, Schemas, changed_column_type, create_plan, drop_plan, same_sequence, supported,
+};
 use text::{base_name, normalize, words};
 
 /// How an object differs between the two sides.
@@ -63,6 +65,16 @@ pub(crate) struct ObjectDef {
     pub name: String,
     pub parent: Option<String>,
     pub ddl: String,
+    /// The output columns of a view (name and type) as the catalog tells; `None` when it does
+    /// not say or the object is not a view.
+    pub columns: Option<Vec<ViewColumn>>,
+}
+
+/// An output column of a view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ViewColumn {
+    pub name: String,
+    pub data_type: String,
 }
 
 const fn kind_name(kind: ObjectKind) -> &'static str {
@@ -131,6 +143,26 @@ async fn without_owned(
     kept
 }
 
+/// The output columns of a view from the catalog. `None` when the driver cannot tell (the
+/// comparison then goes by the definition's text alone).
+async fn catalog_view_columns(
+    conn: &dyn Connection,
+    schema: &str,
+    name: &str,
+) -> Option<Vec<ViewColumn>> {
+    let details = conn.table_details(schema, name).await.ok()?;
+    (!details.columns.is_empty()).then(|| {
+        details
+            .columns
+            .into_iter()
+            .map(|c| ViewColumn {
+                name: c.name,
+                data_type: c.data_type,
+            })
+            .collect()
+    })
+}
+
 async fn read_defs(conn: &dyn Connection, dialect: Dialect, schema: &str) -> Result<Read> {
     let metas: Vec<ObjectMeta> = conn
         .objects(schema)
@@ -164,12 +196,21 @@ async fn read_defs(conn: &dyn Connection, dialect: Dialect, schema: &str) -> Res
             name: m.name.clone(),
             parent: m.parent.clone(),
             ddl: String::new(),
+            columns: None,
         };
         match ddl {
-            Ok(ddl) if !ddl.trim().is_empty() => read.defs.push(ObjectDef {
-                ddl: ddl.trim().to_owned(),
-                ..def
-            }),
+            Ok(ddl) if !ddl.trim().is_empty() => {
+                let columns = if m.kind == ObjectKind::View {
+                    catalog_view_columns(conn, schema, &m.name).await
+                } else {
+                    None
+                };
+                read.defs.push(ObjectDef {
+                    ddl: ddl.trim().to_owned(),
+                    columns,
+                    ..def
+                });
+            }
             other => {
                 let why = other
                     .err()
@@ -210,6 +251,7 @@ fn differs(dialect: Dialect, schemas: Schemas<'_>, source: &ObjectDef, target: &
     }
     normalize(dialect, schemas.source, &source.ddl)
         != normalize(dialect, schemas.target, &target.ddl)
+        || changed_column_type(schemas, source, target).is_some()
 }
 
 fn planned(

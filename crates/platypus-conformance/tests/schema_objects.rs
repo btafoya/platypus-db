@@ -317,6 +317,90 @@ async fn postgres_objects_round_trip() {
     }
 }
 
+/// A view whose column changes type: because its text casts differently, or because the table
+/// under it changed while the text stayed the same. PostgreSQL's `CREATE OR REPLACE VIEW`
+/// refuses that, so the view is dropped and created again, and the second comparison is clean.
+#[tokio::test]
+async fn postgres_view_column_type_change_round_trips() {
+    let _serial = SERIAL.lock().await;
+    let Some(conn) = connect(
+        "PLATYPUS_TEST_PG_URL",
+        "postgres://platypus:platypus@localhost:55432/platypus?sslmode=disable",
+    )
+    .await
+    else {
+        return;
+    };
+    let conn = &*conn;
+    let d = Dialect::Postgres;
+    seed(
+        conn,
+        d,
+        SRC,
+        &[
+            "CREATE TABLE S.t (id int PRIMARY KEY, n int)",
+            "CREATE TABLE S.u (id int PRIMARY KEY, n bigint)",
+            "CREATE VIEW S.w AS SELECT id, n::bigint AS n FROM S.t",
+            "CREATE VIEW S.v AS SELECT id, n FROM S.u",
+        ],
+    )
+    .await;
+    seed(
+        conn,
+        d,
+        DST,
+        &[
+            "CREATE TABLE S.t (id int PRIMARY KEY, n int)",
+            "CREATE TABLE S.u (id int PRIMARY KEY, n int)",
+            "CREATE VIEW S.w AS SELECT id, n::int AS n FROM S.t",
+            "CREATE VIEW S.v AS SELECT id, n FROM S.u",
+        ],
+    )
+    .await;
+    run(conn, &format!("INSERT INTO {DST}.u VALUES (1, 5)"))
+        .await
+        .unwrap();
+    let p = Pair {
+        name: "postgres",
+        dialect: d,
+        source: conn,
+        target: conn,
+        source_schema: SRC,
+        target_schema: DST,
+    };
+    let found = compare_changes(conn, conn, d, SRC, DST).await.unwrap();
+    for id in ["view:w", "view:v"] {
+        let change = found.changes.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(change.change, Changed, "{id}");
+    }
+    let w = found.changes.iter().find(|c| c.id == "view:w").unwrap();
+    assert_eq!(w.statements[0], format!("DROP VIEW IF EXISTS {DST}.w"));
+    assert!(
+        w.warnings.iter().any(|w| w.contains("integer to bigint")),
+        "{:?}",
+        w.warnings
+    );
+    let text = round_trip(
+        &p,
+        &[
+            ("table:u", Changed),
+            ("view:v", Changed),
+            ("view:w", Changed),
+        ],
+    )
+    .await;
+    assert!(text.contains("DROP VIEW IF EXISTS"), "{text}");
+    assert_eq!(
+        value(conn, &format!("SELECT n::text FROM {DST}.v")).await,
+        "5"
+    );
+    for name in [SRC, DST] {
+        run(conn, &format!("DROP SCHEMA {name} CASCADE"))
+            .await
+            .unwrap();
+    }
+}
+
 const PG_REPLACE_SOURCE: &[&str] = &[
     "CREATE TABLE S.t (id int PRIMARY KEY, a text, \"Total\" int)",
     "CREATE VIEW S.loses AS SELECT id FROM S.t",
