@@ -2412,6 +2412,7 @@ const es: Record<string, string> = {
   "Rows are matched by the key of {table}. The script makes the target table like it: rows inserted, updated and, if asked, deleted. It opens in the SQL editor of the target, to review before running.": "Las filas se emparejan por la clave de {table}. El script deja la tabla de destino igual: filas insertadas, actualizadas y, si se pide, eliminadas. Se abre en el editor SQL del destino, para revisarlo antes de ejecutarlo.",
   "Choose a table": "Elige una tabla",
   "Filter (WHERE)": "Filtro (WHERE)",
+  "Filter for the target (WHERE, with its column names)": "Filtro del destino (WHERE, con sus nombres de columna)",
   "Delete rows missing from the source": "Eliminar las filas que faltan en el origen",
   "Same": "Iguales",
   "Only in source → inserted": "Solo en el origen → insertadas",

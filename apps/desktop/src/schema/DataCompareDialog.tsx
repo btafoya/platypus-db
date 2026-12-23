@@ -158,6 +158,7 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
   }, [target.id, targetSchema, targetTable]);
 
   const problem = choicesProblem(choices, sourceColumns, targetColumns);
+  const renames = compareOptions(choices, sourceColumns).column_map != null;
 
   async function compare() {
     setBusy(true);
@@ -247,6 +248,21 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
             }}
           />
         </label>
+        {renames && (
+          <label className="field">
+            <span>{t("Filter for the target (WHERE, with its column names)")}</span>
+            <input
+              value={choices.targetFilter}
+              disabled={busy}
+              spellCheck={false}
+              data-field="target-filter"
+              onChange={(e) => {
+                setChoices({ ...choices, targetFilter: e.target.value });
+                setDiff(null);
+              }}
+            />
+          </label>
+        )}
         <label className="check">
           <input
             type="checkbox"

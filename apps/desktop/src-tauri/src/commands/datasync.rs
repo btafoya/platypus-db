@@ -66,6 +66,8 @@ pub async fn schema_data_statements(
 pub struct ApplyResult {
     /// The statements that ran.
     done: usize,
+    /// Something that went wrong after the commit; the changes were kept.
+    warning: Option<String>,
 }
 
 /// Runs `statements` on the target session in one transaction, rolled back on the first error
@@ -82,7 +84,10 @@ pub async fn apply_data_sync(
     one_off(&conn, async {
         apply_statements(conn.as_ref(), &statements)
             .await
-            .map(|done| ApplyResult { done })
+            .map(|a| ApplyResult {
+                done: a.done,
+                warning: a.warning,
+            })
             .map_err(|e| {
                 let first_line = e.statement.lines().next().unwrap_or_default();
                 let error = CommandError::from(&e.error);

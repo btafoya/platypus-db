@@ -7,6 +7,8 @@ import type { CompareOptions, TableSyncSummary } from "../api";
 /** What the user chose for one table pair, every field as in the form. */
 export interface TableChoices {
   filter: string;
+  /** The filter for the target, when a mapping renames columns and it names them differently. */
+  targetFilter: string;
   deleteMissing: boolean;
   /** The source columns the rows are matched by; empty for the primary key. */
   key: string[];
@@ -15,7 +17,7 @@ export interface TableChoices {
   exclude: string[];
 }
 
-export const emptyChoices = (): TableChoices => ({ filter: "", deleteMissing: false, key: [], mapping: {}, exclude: [] });
+export const emptyChoices = (): TableChoices => ({ filter: "", targetFilter: "", deleteMissing: false, key: [], mapping: {}, exclude: [] });
 
 /** A name as people compare it: `userId`, `user_id` and `USER ID` are the same. */
 const loose = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -70,17 +72,24 @@ export function choicesProblem(choices: TableChoices, source: string[], target: 
 }
 
 /** The options of the comparison for `choices`: the mapping holds only the columns the target
- *  names differently, and what the user left out is left out. */
+ *  names differently, and what the user left out, or matched with no column, is left out. */
 export function compareOptions(choices: TableChoices, source: string[]): CompareOptions {
   const column_map = Object.entries(choices.mapping)
     .filter(([from, to]) => source.includes(from) && to !== "" && to !== from)
     .map(([from, to]): [string, string] => [from, to]);
+  // "(none)" for a column means it is not written: left to the backend it would match by name.
+  const unmatched = Object.entries(choices.mapping)
+    .filter(([from, to]) => source.includes(from) && to === "")
+    .map(([from]) => from);
+  const exclude = [...choices.exclude, ...unmatched.filter((c) => !choices.exclude.includes(c))];
   return {
     filter: choices.filter.trim() === "" ? null : choices.filter.trim(),
+    // Only a mapping that renames columns gives the target a filter of its own.
+    target_filter: column_map.length > 0 ? choices.targetFilter.trim() : null,
     delete_missing: choices.deleteMissing,
     key: choices.key.length > 0 ? choices.key : null,
     column_map: column_map.length > 0 ? column_map : null,
-    exclude: choices.exclude,
+    exclude,
   };
 }
 

@@ -9320,7 +9320,7 @@ async fn syncs_table_data_with_a_key_and_a_mapping() {
         let done = apply_statements(conn, &diff.statements)
             .await
             .unwrap_or_else(|e| panic!("{}: {e:?}", b.name));
-        assert_eq!(done, diff.statements.len(), "{}", b.name);
+        assert_eq!(done.done, diff.statements.len(), "{}", b.name);
         let again = compare_data(conn, conn, d, (&src, &dst), &options)
             .await
             .unwrap_or_else(|e| panic!("{}: {e}", b.name));
@@ -9431,6 +9431,89 @@ async fn syncs_the_data_of_a_schema() {
             assert_eq!((s.added, s.changed, s.removed), (0, 0, 0), "{again:?}");
         }
         for schema in ["conf_ds_a", "conf_ds_b"] {
+            run(conn, &format!("DROP SCHEMA {schema} CASCADE"))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// A parent only in the target that a child there refers to, and the source repoints the child:
+/// the parent's delete must come after the child's update. A table that refers to itself gets a
+/// warning, since its rows are written in key order.
+#[tokio::test]
+async fn syncs_a_deleted_parent_after_its_child_is_repointed() {
+    use platypus_sql::Dialect;
+    use platypus_transfer::compare::CompareOptions;
+    use platypus_transfer::sync::{
+        Ends, apply_statements, compare_schema_data, schema_data_statements,
+    };
+
+    let _serial = SERIAL.lock().await;
+    for b in backends().await {
+        if b.name != "postgres" {
+            continue;
+        }
+        let conn = b.connect().await;
+        let conn = &*conn;
+        for schema in ["conf_dr_a", "conf_dr_b"] {
+            run(conn, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                .await
+                .unwrap();
+            run(conn, &format!("CREATE SCHEMA {schema}")).await.unwrap();
+            for sql in [
+                format!("CREATE TABLE {schema}.p (id int PRIMARY KEY)"),
+                format!(
+                    "CREATE TABLE {schema}.c (id int PRIMARY KEY, p_id int REFERENCES {schema}.p (id))"
+                ),
+                format!(
+                    "CREATE TABLE {schema}.category (id int PRIMARY KEY, parent_id int REFERENCES {schema}.category (id))"
+                ),
+            ] {
+                run(conn, &sql).await.unwrap();
+            }
+        }
+        for sql in [
+            "INSERT INTO conf_dr_a.p VALUES (1)",
+            "INSERT INTO conf_dr_a.c VALUES (1, 1)",
+            "INSERT INTO conf_dr_a.category VALUES (1, NULL), (2, 1)",
+            "INSERT INTO conf_dr_b.p VALUES (1), (9)",
+            "INSERT INTO conf_dr_b.c VALUES (1, 9)",
+        ] {
+            run(conn, sql).await.unwrap();
+        }
+        let ends = Ends {
+            source: conn,
+            target: conn,
+            dialect: Dialect::Postgres,
+            source_schema: "conf_dr_a",
+            target_schema: "conf_dr_b",
+        };
+        let options = CompareOptions {
+            delete_missing: true,
+            ..CompareOptions::default()
+        };
+        let tables = ["c".to_owned(), "category".to_owned(), "p".to_owned()];
+        let plan = schema_data_statements(&ends, &tables, &options)
+            .await
+            .unwrap();
+        let category = plan.tables.iter().find(|t| t.table == "category").unwrap();
+        assert!(
+            category
+                .warnings
+                .iter()
+                .any(|w| w.contains("refers to itself")),
+            "{:?}",
+            category.warnings
+        );
+        apply_statements(conn, &plan.statements)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let again = compare_schema_data(&ends, &options).await.unwrap();
+        for s in again.iter().filter(|s| s.only_in.is_none()) {
+            assert_eq!((s.added, s.changed, s.removed), (0, 0, 0), "{again:?}");
+        }
+        for schema in ["conf_dr_a", "conf_dr_b"] {
             run(conn, &format!("DROP SCHEMA {schema} CASCADE"))
                 .await
                 .unwrap();

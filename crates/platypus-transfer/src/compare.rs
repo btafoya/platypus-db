@@ -39,6 +39,11 @@ pub struct CompareOptions {
     /// A condition both tables are read with, e.g. `created_at >= '2026-01-01'`.
     #[serde(default)]
     pub filter: Option<String>,
+    /// The condition the target is read with, when it differs from `filter` (a mapping that
+    /// renames columns: the target's columns are named differently); `None` reads the target
+    /// with `filter`, and an empty one reads it whole.
+    #[serde(default)]
+    pub target_filter: Option<String>,
     /// Whether the rows only in the target are deleted.
     #[serde(default)]
     pub delete_missing: bool,
@@ -57,6 +62,16 @@ pub struct CompareOptions {
 }
 
 impl CompareOptions {
+    /// The condition the source is read with.
+    fn source_filter(&self) -> Option<&str> {
+        self.filter.as_deref()
+    }
+
+    /// The condition the target is read with: its own, else the source's.
+    fn target_filter(&self) -> Option<&str> {
+        self.target_filter.as_deref().or(self.filter.as_deref())
+    }
+
     /// The target's name for the source column `name`.
     fn target_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.column_map
@@ -182,14 +197,14 @@ pub async fn compare_data(
             dialect,
             from,
             (&layout.columns, layout.key),
-            options
+            options.source_filter()
         ),
         read(
             target,
             dialect,
             to,
             (&layout.target_columns, layout.key),
-            options
+            options.target_filter()
         )
     )?;
     if options.key.is_some() {
@@ -377,6 +392,15 @@ fn key_of(details: &TableDetails) -> Option<Vec<String>> {
         .cloned()
 }
 
+/// ` WHERE <filter>`, or nothing for no filter or a blank one.
+fn where_clause(filter: Option<&str>) -> String {
+    filter
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(|f| format!(" WHERE {f}"))
+        .unwrap_or_default()
+}
+
 /// The rows of `table`, its `columns` as given, sorted by the key, and how
 /// their values are written (`None` without rows).
 async fn read(
@@ -384,7 +408,7 @@ async fn read(
     dialect: Dialect,
     table: &TableRef,
     (columns, key): (&[String], usize),
-    options: &CompareOptions,
+    filter: Option<&str>,
 ) -> Result<(Vec<Row>, Option<Vec<ValueKind>>)> {
     let quoted: Vec<_> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
     // PostgreSQL writes every value as its own text, which it reads back as the column's
@@ -394,13 +418,7 @@ async fn read(
     } else {
         quoted.iter().map(ToString::to_string).collect()
     };
-    let filter = options
-        .filter
-        .as_deref()
-        .map(str::trim)
-        .filter(|f| !f.is_empty())
-        .map(|f| format!(" WHERE {f}"))
-        .unwrap_or_default();
+    let filter = where_clause(filter);
     let sql = format!(
         // A PostgreSQL table's rows with those of its partitions and children, as a query
         // reads them: a partitioned table holds none of its own.
@@ -648,6 +666,29 @@ mod tests {
     }
 
     const KINDS: [ValueKind; 3] = [ValueKind::Integer, ValueKind::Text, ValueKind::Integer];
+
+    #[test]
+    fn the_target_has_its_own_filter_when_given() {
+        let both = CompareOptions {
+            filter: Some("a > 1".to_owned()),
+            ..CompareOptions::default()
+        };
+        assert_eq!(both.source_filter(), Some("a > 1"));
+        assert_eq!(both.target_filter(), Some("a > 1"));
+        let own = CompareOptions {
+            target_filter: Some("b > 1".to_owned()),
+            ..both.clone()
+        };
+        assert_eq!(own.source_filter(), Some("a > 1"));
+        assert_eq!(own.target_filter(), Some("b > 1"));
+        // An empty one reads the target whole.
+        let none = CompareOptions {
+            target_filter: Some(String::new()),
+            ..both
+        };
+        assert_eq!(where_clause(none.target_filter()), "");
+        assert_eq!(where_clause(Some(" x = 1 ")), " WHERE x = 1");
+    }
 
     #[test]
     fn inserts_updates_and_deletes_to_make_the_target_like_the_source() {

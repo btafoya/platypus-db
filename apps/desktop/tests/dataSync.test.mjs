@@ -48,12 +48,13 @@ test("compareOptions keeps only the mapping that renames and the key that was ch
   const choices = { ...emptyChoices(), filter: "  id > 3 ", mapping: { name: "title", id: "id", note: "", gone: "x" }, key: ["code"], exclude: ["note"], deleteMissing: true };
   assert.deepEqual(compareOptions(choices, ["id", "name", "note", "code"]), {
     filter: "id > 3",
+    target_filter: "",
     delete_missing: true,
     key: ["code"],
     column_map: [["name", "title"]],
     exclude: ["note"],
   });
-  assert.deepEqual(compareOptions(emptyChoices(), ["id"]), { filter: null, delete_missing: false, key: null, column_map: null, exclude: [] });
+  assert.deepEqual(compareOptions(emptyChoices(), ["id"]), { filter: null, target_filter: null, delete_missing: false, key: null, column_map: null, exclude: [] });
 });
 
 test("choicesProblem finds the choices a comparison would refuse", () => {
@@ -138,4 +139,19 @@ test("table results: all applied, or the failing table named and the rest rolled
     tableResults(tables, owners, counts, 2).map((r) => r.outcome),
     ["failed", "rolled_back", "nothing"],
   );
+});
+
+test("a column matched with (none) is sent in exclude, so the backend does not match it by name", () => {
+  const choices = { ...emptyChoices(), mapping: { name: "", note: "" }, exclude: ["note"] };
+  const options = compareOptions(choices, ["id", "name", "note"]);
+  assert.deepEqual(options.exclude, ["note", "name"]);
+  assert.equal(options.column_map, null);
+});
+
+test("the target gets a filter of its own only when the mapping renames columns", () => {
+  const renamed = { ...emptyChoices(), filter: "a > 1", targetFilter: " b > 1 ", mapping: { a: "b" } };
+  const options = compareOptions(renamed, ["a"]);
+  assert.equal(options.filter, "a > 1");
+  assert.equal(options.target_filter, "b > 1");
+  assert.equal(compareOptions({ ...emptyChoices(), filter: "a > 1", targetFilter: "zzz" }, ["a"]).target_filter, null);
 });

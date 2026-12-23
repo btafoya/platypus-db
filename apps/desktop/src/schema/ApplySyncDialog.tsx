@@ -8,7 +8,7 @@ import { CONFIRM_WORD, confirmed, countStatements, needsTypedConfirmation } from
 import { isProduction } from "../connections";
 
 /** How a run ended, for the dialog that opened this one. */
-export type SyncOutcome = { ok: true; done: number } | { ok: false; error: string };
+export type SyncOutcome = { ok: true; done: number; warning?: string } | { ok: false; error: string };
 
 interface Props {
   /** The target: the connection the statements run on. */
@@ -54,7 +54,8 @@ export function ApplySyncDialog({ connection, database, title, statements, onFin
       if (sid === null) return;
       const request = await check(connection, await checked(connection, statements), async () => sid);
       if (request && !(await new Promise<boolean>((resolve) => setGuard({ request, resolve })))) return;
-      result = { ok: true, done: (await api.applyDataSync(sid, statements)).done };
+      const applied = await api.applyDataSync(sid, statements);
+      result = { ok: true, done: applied.done, warning: applied.warning ?? undefined };
     } catch (e) {
       result = { ok: false, error: toCommandError(e).message };
     } finally {
@@ -84,6 +85,11 @@ export function ApplySyncDialog({ connection, database, title, statements, onFin
         {outcome?.ok === true && (
           <div className="notice small" data-field="sync-result">
             {plural(outcome.done, "Applied {n} statement.", "Applied {n} statements.")}
+          </div>
+        )}
+        {outcome?.ok === true && outcome.warning && (
+          <div className="notice warn small" data-field="sync-warning">
+            {outcome.warning}
           </div>
         )}
         {outcome?.ok === false && (

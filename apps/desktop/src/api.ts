@@ -1388,6 +1388,8 @@ interface TableRef {
 export interface CompareOptions {
   /** A condition both tables are read with. */
   filter: string | null;
+  /** A condition for the target when a mapping renames columns: `filter` names the source's. */
+  target_filter?: string | null;
   /** Whether the rows only in the target are deleted. */
   delete_missing: boolean;
   /** The source columns the rows are matched by; absent for the primary key or a unique key. */
@@ -3168,7 +3170,7 @@ export const api = {
     options: CompareOptions,
   ) => invoke<SchemaStatements>("schema_data_statements", { sourceSession, sourceSchema, targetSession, targetSchema, tables, options }),
   /** Runs the statements on the target in one transaction, rolled back on the first error. */
-  applyDataSync: (targetSession: number, statements: string[]) => invoke<{ done: number }>("apply_data_sync", { targetSession, statements }),
+  applyDataSync: (targetSession: number, statements: string[]) => invoke<{ done: number; warning: string | null }>("apply_data_sync", { targetSession, statements }),
   /** Takes a snapshot of the schema's structure; nothing is stored if it is the same as the latest. */
   takeSchemaSnapshot: (sessionId: number, connectionId: string, database: string | null, schema: string, label: string | null) =>
     invoke<SnapshotTaken>("take_schema_snapshot", { sessionId, connectionId, database, schema, label }),

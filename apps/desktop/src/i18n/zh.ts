@@ -2412,6 +2412,7 @@ const zh: Record<string, string> = {
   "Rows are matched by the key of {table}. The script makes the target table like it: rows inserted, updated and, if asked, deleted. It opens in the SQL editor of the target, to review before running.": "按 {table} 的键匹配行。脚本使目标表与之一致：插入、更新行，并按需删除行。脚本会在目标的 SQL 编辑器中打开，执行前请先检查。",
   "Choose a table": "选择表",
   "Filter (WHERE)": "筛选 (WHERE)",
+  "Filter for the target (WHERE, with its column names)": "目标的筛选 (WHERE，使用目标的列名)",
   "Delete rows missing from the source": "删除源中不存在的行",
   "Same": "相同",
   "Only in source → inserted": "仅在源中 → 插入",

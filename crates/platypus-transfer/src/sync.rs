@@ -80,8 +80,8 @@ pub struct TableStatements {
 pub struct SchemaStatements {
     /// The tables, referenced ones first.
     pub tables: Vec<TableStatements>,
-    /// Every statement in the order that keeps the foreign keys satisfied: the deletes of the
-    /// tables that refer to others first, then the updates and inserts, referenced tables
+    /// Every statement in the order that keeps the foreign keys satisfied: the updates and
+    /// inserts, referenced tables first, then the deletes, the tables that refer to others
     /// first.
     pub statements: Vec<String>,
     /// For each of `statements`, the index in `tables` of the table it belongs to.
@@ -160,22 +160,43 @@ pub fn fk_order(names: Vec<String>, refs: &dyn Fn(&str) -> Vec<String>) -> Vec<S
     done
 }
 
-/// The tables of the target in `names`, referenced ones first.
-async fn in_fk_order(ends: &Ends<'_>, names: Vec<String>) -> Result<Vec<String>> {
+/// The tables of the target in `names`, referenced ones first, the tables that refer to
+/// themselves, and the tables whose definition could not be read (with the reason): those are
+/// taken as referring to nothing.
+struct FkPlan {
+    order: Vec<String>,
+    self_referencing: Vec<String>,
+    unreadable: Vec<(String, String)>,
+}
+
+async fn in_fk_order(ends: &Ends<'_>, names: Vec<String>) -> FkPlan {
     let mut references = std::collections::HashMap::new();
+    let mut self_referencing = Vec::new();
+    let mut unreadable = Vec::new();
     for name in &names {
-        let details = ends.target.table_details(ends.target_schema, name).await?;
-        let refs: Vec<String> = details
-            .foreign_keys
-            .into_iter()
-            .filter(|fk| fk.ref_schema.is_empty() || fk.ref_schema == ends.target_schema)
-            .map(|fk| fk.ref_table)
-            .collect();
+        let refs: Vec<String> = match ends.target.table_details(ends.target_schema, name).await {
+            Ok(details) => details
+                .foreign_keys
+                .into_iter()
+                .filter(|fk| fk.ref_schema.is_empty() || fk.ref_schema == ends.target_schema)
+                .map(|fk| fk.ref_table)
+                .collect(),
+            Err(e) => {
+                unreadable.push((name.clone(), e.to_string()));
+                Vec::new()
+            }
+        };
+        if refs.contains(name) {
+            self_referencing.push(name.clone());
+        }
         references.insert(name.clone(), refs);
     }
-    Ok(fk_order(names, &|t| {
-        references.get(t).cloned().unwrap_or_default()
-    }))
+    let order = fk_order(names, &|t| references.get(t).cloned().unwrap_or_default());
+    FkPlan {
+        order,
+        self_referencing,
+        unreadable,
+    }
 }
 
 /// Compares every table of the source schema with the one of the target of the same name,
@@ -202,10 +223,20 @@ pub async fn compare_schema_data(
         .collect();
     let options = table_options(options);
     let mut out = Vec::new();
-    for name in in_fk_order(ends, both).await? {
-        out.push(match one_table(ends, &name, &options).await {
+    let plan = in_fk_order(ends, both).await;
+    for name in &plan.order {
+        if let Some((_, why)) = plan.unreadable.iter().find(|(n, _)| n == name) {
+            out.push(TableSyncSummary::skipped(
+                name,
+                Some(name),
+                format!("The table's definition cannot be read: {why}"),
+                None,
+            ));
+            continue;
+        }
+        out.push(match one_table(ends, name, &options).await {
             Ok(summary) => summary,
-            Err(e) => TableSyncSummary::skipped(&name, Some(&name), e.to_string(), None),
+            Err(e) => TableSyncSummary::skipped(name, Some(name), e.to_string(), None),
         });
     }
     for name in source_tables.iter().filter(|t| !target_tables.contains(t)) {
@@ -278,10 +309,18 @@ pub async fn schema_data_statements(
 ) -> Result<SchemaStatements> {
     let options = table_options(options);
     let mut out = Vec::new();
-    for name in in_fk_order(ends, tables.to_vec()).await? {
-        let diff = diff_of(ends, &name, &options)
+    let plan = in_fk_order(ends, tables.to_vec()).await;
+    for name in plan.order {
+        let mut diff = diff_of(ends, &name, &options)
             .await
             .map_err(|e| Error::Other(format!("{name}: {e}")))?;
+        if plan.self_referencing.contains(&name) && !diff.statements.is_empty() {
+            diff.warnings.push(
+                "The table refers to itself: its rows are written in key order, so a row that \
+                 refers to one written after it can fail; fix the order by hand if it does."
+                    .to_owned(),
+            );
+        }
         let deletes = diff
             .statements
             .iter()
@@ -303,21 +342,22 @@ pub async fn schema_data_statements(
 }
 
 /// The statements of `tables` (referenced ones first), each with the index of its table, in
-/// the order the foreign keys need: the deletes from the last table to the first, then the rest
-/// from the first to the last.
+/// the order the foreign keys need: the updates and inserts from the first table to the last,
+/// then the deletes from the last table to the first, so a row is deleted only after the rows
+/// that referred to it were repointed or deleted.
 #[must_use]
 pub fn ordered(tables: &[TableStatements]) -> Vec<(usize, String)> {
     let indexed = |t: usize, s: &String| (t, s.clone());
+    let rest = tables
+        .iter()
+        .enumerate()
+        .flat_map(|(i, t)| t.statements[t.deletes..].iter().map(move |s| indexed(i, s)));
     let deletes = tables
         .iter()
         .enumerate()
         .rev()
         .flat_map(|(i, t)| t.statements[..t.deletes].iter().map(move |s| indexed(i, s)));
-    let rest = tables
-        .iter()
-        .enumerate()
-        .flat_map(|(i, t)| t.statements[t.deletes..].iter().map(move |s| indexed(i, s)));
-    deletes.chain(rest).collect()
+    rest.chain(deletes).collect()
 }
 
 /// Why [`apply_statements`] stopped.
@@ -329,8 +369,34 @@ pub struct SyncError {
     pub error: Error,
 }
 
+/// What [`apply_statements`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// The statements that ran and were committed.
+    pub done: usize,
+    /// Something that went wrong after the commit, which does not undo it.
+    pub warning: Option<String>,
+}
+
+/// The outcome of a run once the transaction is over: a failure to restore autocommit after a
+/// successful commit is a warning, since the changes are kept.
+fn finished(
+    result: std::result::Result<(), Box<SyncError>>,
+    restored: Result<()>,
+    done: usize,
+) -> std::result::Result<Applied, Box<SyncError>> {
+    result?;
+    Ok(Applied {
+        done,
+        warning: restored.err().map(|e| {
+            format!("The changes were committed, but the connection could not return to autocommit mode: {e}")
+        }),
+    })
+}
+
 /// Runs `statements` in one transaction and commits it; on the first error nothing is kept.
-/// The connection must be in autocommit mode with no transaction open, and is left so.
+/// The connection must be in autocommit mode with no transaction open, and is left so (if it
+/// cannot be, and the commit went through, the result carries a warning).
 ///
 /// # Errors
 ///
@@ -339,7 +405,7 @@ pub struct SyncError {
 pub async fn apply_statements(
     conn: &dyn Connection,
     statements: &[String],
-) -> std::result::Result<usize, Box<SyncError>> {
+) -> std::result::Result<Applied, Box<SyncError>> {
     let fail = |number: usize, statement: &str, error: Error| {
         Box::new(SyncError {
             number,
@@ -348,7 +414,10 @@ pub async fn apply_statements(
         })
     };
     if statements.is_empty() {
-        return Ok(0);
+        return Ok(Applied {
+            done: 0,
+            warning: None,
+        });
     }
     conn.set_autocommit(false)
         .await
@@ -362,9 +431,7 @@ pub async fn apply_statements(
         let _ = conn.rollback().await;
     }
     let restored = conn.set_autocommit(true).await;
-    result?;
-    restored.map_err(|e| fail(0, "COMMIT", e))?;
-    Ok(statements.len())
+    finished(result, restored, statements.len())
 }
 
 async fn run_all(
@@ -416,6 +483,22 @@ mod tests {
         assert_eq!(fk_order(names(&["a", "b"]), &refs).len(), 2);
     }
 
+    #[test]
+    fn failing_to_restore_autocommit_after_a_commit_is_a_warning() {
+        let ok = finished(Ok(()), Err(Error::Other("gone".to_owned())), 3).unwrap();
+        assert_eq!(ok.done, 3);
+        assert!(ok.warning.unwrap().contains("committed"));
+        let clean = finished(Ok(()), Ok(()), 3).unwrap();
+        assert_eq!(clean.warning, None);
+        let failed = Box::new(SyncError {
+            number: 2,
+            statement: "X".to_owned(),
+            error: Error::Other("bad".to_owned()),
+        });
+        let err = finished(Err(failed), Err(Error::Other("gone".to_owned())), 3).unwrap_err();
+        assert_eq!(err.number, 2);
+    }
+
     fn table(name: &str, statements: &[&str], deletes: usize) -> TableStatements {
         TableStatements {
             table: name.to_owned(),
@@ -426,13 +509,13 @@ mod tests {
     }
 
     #[test]
-    fn deletes_run_children_first_and_the_rest_parents_first() {
+    fn the_rest_runs_parents_first_then_the_deletes_children_first() {
         let tables = [
             table("parent", &["DEL p", "UPD p", "INS p"], 1),
             table("child", &["DEL c", "INS c"], 1),
         ];
         let (owners, statements): (Vec<usize>, Vec<String>) = ordered(&tables).into_iter().unzip();
-        assert_eq!(statements, ["DEL c", "DEL p", "UPD p", "INS p", "INS c"]);
-        assert_eq!(owners, [1, 0, 0, 0, 1]);
+        assert_eq!(statements, ["UPD p", "INS p", "INS c", "DEL c", "DEL p"]);
+        assert_eq!(owners, [0, 0, 1, 1, 0]);
     }
 }
