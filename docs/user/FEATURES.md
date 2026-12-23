@@ -477,6 +477,15 @@ created again with its rows copied.
   in the target; tables over the limit, without a key, or on one side only are skipped and say why).
   Tick the tables to synchronize and apply: rows are deleted children first and inserted parents
   first, in one transaction, and each table shows its result.
+- **Comparison profiles**: *Save profile…* in the schema compare, data compare and *Sync data with…*
+  dialogs keeps the source, target, output, what you unticked and the data options (key, mapping,
+  filters) under a name; the profile picker fills the dialog and *Run* compares with one click.
+  Profiles hold no passwords and stay on this computer. A schema profile can be scheduled
+  (*Schedule…* in the result, or the task kind "Compare two schemas" in the scheduled tasks):
+  a run with differences shows as failed in the run history with their count, and does not retry.
+- **Renamed columns** (opt-in, *Detect renamed columns* in the schema compare): a column dropped on
+  one side and added on the other with the same type, nullability, default and position, and no
+  other candidate, becomes a `RENAME COLUMN` that keeps its data, with a warning to check it.
 - **Schema history**: snapshots of a schema's tables, taken by hand or by a scheduled task
   (only when something changed); tick two, or one and *Now*, to see what changed by table
   and open the script between them.
@@ -574,7 +583,9 @@ box resize by their edge or corner; the list keeps its width.
   refused for the server's own databases and the one you are connected to. A **Permissions**
   matrix shows who has which privilege on the selected database and turns your ticks into
   `GRANT` and `REVOKE` statements, previewed before they run. Not on read-only connections.
-  PostgreSQL, MySQL, MariaDB, SQL Server and ClickHouse.
+  PostgreSQL, MySQL, MariaDB, SQL Server and ClickHouse. On PostgreSQL, **Copy…** makes a new
+  database from the selected one (`CREATE DATABASE … TEMPLATE`), which needs every other session
+  of the source database closed.
 - **Debug…** a PL/pgSQL function or procedure (PostgreSQL with the `pldebugger` extension):
   arguments in a form, then step into, step over, continue (F11, F10, F5), breakpoints on the
   source, the stack, variables you can change, and the result at the end.

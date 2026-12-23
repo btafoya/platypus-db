@@ -1528,14 +1528,14 @@ duplicare tipi o metodi.
 | **Pannello Utenti e ruoli** dentro la scheda: riuso di `Users.tsx` e `UserDialogs.tsx` senza duplicarli; aggiornamento degli scenari E2E degli utenti | P1 | J |
 | **Matrice dei permessi**: scelta di utente/ruolo e ambito, griglia di caselle, differenza in GRANT/REVOKE, anteprima SQL, applicazione con conferma; mostra solo i privilegi che esistono per l'ambito e il motore | P1 | D |
 | **SQL Server**: crea, modifica (collation, recovery model), elimina | P2 | D |
-| **Oracle**: "database" come schema/utente o PDB, con testi dell'interfaccia adatti | P2 | D |
+| ⛔ **Oracle**: "database" come schema/utente o PDB, con testi dell'interfaccia adatti | P2 | D |
 | **ClickHouse**: crea, modifica (engine, comment), elimina | P2 | D |
-| **Database su file** (SQLite, DuckDB, libSQL): crea ed elimina il file, con conferma | P2 | D |
+| ⏭ **Database su file** (SQLite, DuckDB, libSQL): crea ed elimina il file, con conferma | P2 | D |
 | **Vista dei permessi "per database" e "per utente"** nella matrice | P2 | N |
 | **Conformance**: crea → modifica → elimina e grant → revoke su ogni driver con i container Docker | P1 | P |
 | **Scenari E2E** corposi: crea, modifica, elimina con nome sbagliato (errore), grant e revoke dalla matrice, connessione di sola lettura che blocca, driver non supportato senza la scheda | P1 | P |
 | **SQL Server, ClickHouse e MariaDB provati con Docker**: conformance di `manages_databases`, matrice dei permessi (mappatura dei privilegi di database di SQL Server) e scenario E2E `admin-databases-postgres` (scritti, mai eseguiti) | P2 | P |
-| **Copia di un database** (stesso server) e **rinomina** dove il motore lo permette | P3 | N |
+| ✅ **Copia di un database** (stesso server) e **rinomina** dove il motore lo permette | P3 | N |
 | **MongoDB, Redis, Cassandra, Search**: gestione dei database/keyspace/indici con le stesse finestre | P3 | N |
 | Documentazione: [FEATURES.md](../user/FEATURES.md), `EXTENDING.md` (come un driver espone `database_admin`) | P2 | P |
 
@@ -1552,7 +1552,7 @@ scenari E2E `schema-compare-checklist-sqlite` e `data-sync-postgres`, la sincron
 MySQL e gli altri. Limiti noti: le righe di una tabella che punta a se stessa restano in ordine di
 chiave (c'è un avviso); un cambio di tipo di colonna in una vista non si rileva; i controlli di
 produzione e di UPDATE/DELETE senza WHERE sono solo nel frontend, come per `apply_table_script`.
-Restano i P3. Il confronto schemi (`platypus-schema/src/compare.rs`, *Compare with…*) e il confronto
+Fatti anche i P3 tranne il confronto tra database di tipo diverso e la verifica con Docker (SQL Server, Oracle, MariaDB). Il confronto schemi (`platypus-schema/src/compare.rs`, *Compare with…*) e il confronto
 dati (`platypus_transfer::compare`, *Compare data with…*) esistono già (gruppo I). Questo gruppo
 chiude i vuoti rispetto a *Structure Synchronization* e *Data Synchronization* di Navicat.
 Oggi il confronto schemi vede solo le tabelle (viste, routine, trigger e sequenze no), mostra solo
@@ -1596,13 +1596,13 @@ gruppo aperto
 | ✅ **Sincronizzazione di uno schema intero**: tabelle abbinate per nome, riepilogo per tabella (uguali, cambiate, solo nell'origine, solo nella destinazione), caselle per scegliere quali sincronizzare, esecuzione nell'ordine delle FK, esito per tabella; le tabelle oltre il limite di 500.000 righe sono saltate e il riepilogo lo dice | P2 | D |
 | **Conformance**: per ogni driver confronta, applica e confronta di nuovo senza più differenze, per ogni tipo di oggetto e per la sincronizzazione dati | P1 | P |
 | **Scenari E2E** corposi: spuntare e togliere differenze, applicare, errore a metà (script fermo e messaggio), sola lettura, sincronizzazione di uno schema, ripristino della transazione | P1 | P |
-| Chiavi esterne, indici e vincoli CHECK delle tabelle già coperti restano com'erano; **colonna rinominata** riconosciuta (stesso tipo e posizione) invece di eliminata e aggiunta, con conferma | P3 | N |
-| **Righe di una tabella autoreferente** ordinate per dipendenza (INSERT genitori per primi, DELETE figli per primi) nella sincronizzazione dati, invece dell'avviso | P3 | N |
-| **Cambio di tipo di colonna in una vista** riconosciuto nel confronto (oggi solo il testo del DDL) | P3 | N |
-| **Controlli lato backend** per `apply_data_sync` e `apply_table_script`: produzione e UPDATE/DELETE senza WHERE oggi sono solo nel frontend | P3 | L |
+| ✅ Chiavi esterne, indici e vincoli CHECK delle tabelle già coperti restano com'erano; **colonna rinominata** riconosciuta (stesso tipo e posizione) invece di eliminata e aggiunta, con conferma | P3 | N |
+| ✅ **Righe di una tabella autoreferente** ordinate per dipendenza (INSERT genitori per primi, DELETE figli per primi) nella sincronizzazione dati, invece dell'avviso | P3 | N |
+| ✅ **Cambio di tipo di colonna in una vista** riconosciuto nel confronto (oggi solo il testo del DDL) | P3 | N |
+| ✅ **Controlli lato backend** per `apply_data_sync` e `apply_table_script`: produzione e UPDATE/DELETE senza WHERE oggi sono solo nel frontend | P3 | L |
 | **SQL Server, Oracle e MariaDB provati con Docker**: confronto oggetti e sincronizzazione dati, conformance e scenari E2E (scritti, mai eseguiti) | P2 | P |
-| **Profili di confronto salvati** (origine, destinazione, oggetti scelti) e riesecuzione con un clic | P3 | D |
-| **Confronto pianificato** con avviso se compaiono differenze (schede di pianificazione del gruppo J) | P3 | N |
+| ✅ **Profili di confronto salvati** (origine, destinazione, oggetti scelti) e riesecuzione con un clic | P3 | D |
+| ✅ **Confronto pianificato** con avviso se compaiono differenze (schede di pianificazione del gruppo J) | P3 | N |
 | **Tra database di tipo diverso** (es. PostgreSQL → MySQL) con la traduzione dei tipi | P3 | N |
 | ✅ Documentazione: [FEATURES.md](../user/FEATURES.md); `EXTENDING.md` (come un driver espone i suoi oggetti al confronto) | P2 | P |
 
