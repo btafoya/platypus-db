@@ -480,7 +480,10 @@ created again with its rows copied.
 - **Comparison profiles**: *Save profile…* in the schema compare, data compare and *Sync data with…*
   dialogs keeps the source, target, output, what you unticked and the data options (key, mapping,
   filters) under a name; the profile picker fills the dialog and *Run* compares with one click.
-  Profiles hold no passwords and stay on this computer. A schema profile can be scheduled
+  Profiles hold no passwords, only connection ids and schema and table names, and travel with the
+  encrypted sync like scripts do (a profile whose connection is missing on another computer stays
+  listed and shows as unusable; a name already taken there gets a " (2)" suffix; a profile that a
+  scheduled task runs on that computer is not removed by a deletion made elsewhere). A schema profile can be scheduled
   (*Schedule…* in the result, or the task kind "Compare two schemas" in the scheduled tasks):
   a run with differences shows as failed in the run history with their count, and does not retry.
 - **Renamed columns** (opt-in, *Detect renamed columns* in the schema compare): a column dropped on
@@ -843,8 +846,8 @@ through the MCP server.
   SQL, its title and, if asked, the parameter values, naming the database but never a password.
   Opening one (palette, drag and drop, double click) finds the matching saved connection, or
   offers a new one filled in, and shows the query without running it.
-- **Sync** (Settings): settings, connections without passwords, projects and scripts kept in
-  one end-to-end encrypted file in a folder you choose (a cloud drive, a network share); other
+- **Sync** (Settings): settings, connections without passwords, projects, scripts and comparison profiles
+  kept in one end-to-end encrypted file in a folder you choose (a cloud drive, a network share); other
   computers with the same passphrase merge it with their own, keeping both versions of
   something changed on two sides.
 - **Shared projects**: *Share project…* writes a project's connections (without credentials)
