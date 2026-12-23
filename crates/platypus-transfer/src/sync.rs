@@ -68,9 +68,9 @@ impl TableSyncSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TableStatements {
     pub table: String,
-    /// In the order they run for this table: deletes, updates, inserts.
+    /// In the order they run for this table: updates, inserts, deletes.
     pub statements: Vec<String>,
-    /// How many of `statements`, from the first, are deletes.
+    /// How many of `statements`, from the last, are deletes.
     pub deletes: usize,
     pub warnings: Vec<String>,
 }
@@ -307,6 +307,7 @@ pub async fn schema_data_statements(
         let deletes = diff
             .statements
             .iter()
+            .rev()
             .take_while(|s| s.starts_with("DELETE"))
             .count();
         out.push(TableStatements {
@@ -331,15 +332,16 @@ pub async fn schema_data_statements(
 #[must_use]
 pub fn ordered(tables: &[TableStatements]) -> Vec<(usize, String)> {
     let indexed = |t: usize, s: &String| (t, s.clone());
-    let rest = tables
-        .iter()
-        .enumerate()
-        .flat_map(|(i, t)| t.statements[t.deletes..].iter().map(move |s| indexed(i, s)));
-    let deletes = tables
-        .iter()
-        .enumerate()
-        .rev()
-        .flat_map(|(i, t)| t.statements[..t.deletes].iter().map(move |s| indexed(i, s)));
+    let rest = tables.iter().enumerate().flat_map(|(i, t)| {
+        t.statements[..t.statements.len() - t.deletes]
+            .iter()
+            .map(move |s| indexed(i, s))
+    });
+    let deletes = tables.iter().enumerate().rev().flat_map(|(i, t)| {
+        t.statements[t.statements.len() - t.deletes..]
+            .iter()
+            .map(move |s| indexed(i, s))
+    });
     rest.chain(deletes).collect()
 }
 
@@ -494,8 +496,8 @@ mod tests {
     #[test]
     fn the_rest_runs_parents_first_then_the_deletes_children_first() {
         let tables = [
-            table("parent", &["DEL p", "UPD p", "INS p"], 1),
-            table("child", &["DEL c", "INS c"], 1),
+            table("parent", &["UPD p", "INS p", "DEL p"], 1),
+            table("child", &["INS c", "DEL c"], 1),
         ];
         let (owners, statements): (Vec<usize>, Vec<String>) = ordered(&tables).into_iter().unzip();
         assert_eq!(statements, ["UPD p", "INS p", "INS c", "DEL c", "DEL p"]);

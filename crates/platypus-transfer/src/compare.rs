@@ -595,9 +595,14 @@ pub fn diff(
     // The rows only in the target, in key order as read.
     let mut removed: Vec<Row> = targets.into_values().collect();
     removed.sort();
-    let (delete_order, mut cycle) = deletion_order(&removed, &layout.self_refs);
+    // The order and the cycle check only matter when the rows are deleted.
+    let (delete_order, mut cycle) = if delete_missing {
+        deletion_order(&removed, &layout.self_refs)
+    } else {
+        (Vec::new(), false)
+    };
     let keys = |rows: &[Row]| -> Vec<Row> { rows.iter().map(key_of).collect() };
-    remove(
+    let delete_sql = remove(
         &mut out,
         dialect,
         table,
@@ -634,6 +639,9 @@ pub fn diff(
         out.statements.extend(update_sql);
         out.statements.extend(insert_sql);
     }
+    // The deletes go last: a surviving child may still point at a deleted row until an update
+    // repoints it.
+    out.statements.extend(delete_sql);
     Ok(out)
 }
 
@@ -698,7 +706,8 @@ fn repoints_to_added(updates: &[(Row, Vec<usize>)], added: &[Row], refs: &[SelfR
     })
 }
 
-/// Counts the rows only in the target (their `keys`) and deletes them if asked.
+/// Counts the rows only in the target (their `keys`) and returns the statements that delete them
+/// if asked.
 fn remove(
     out: &mut DataDiff,
     dialect: Dialect,
@@ -706,8 +715,9 @@ fn remove(
     columns: &[Column<'_>],
     (keys, delete_order): (&[Row], &[Row]),
     delete_missing: bool,
-) -> std::result::Result<(), dml::InvalidValue> {
+) -> std::result::Result<Vec<String>, dml::InvalidValue> {
     out.removed = keys.len() as u64;
+    let mut statements = Vec::new();
     for key in keys {
         sample(out, Change::Removed, key.clone(), Vec::new());
     }
@@ -722,13 +732,13 @@ fn remove(
             })
             .collect();
         for s in dml::deletes(dialect, table, columns, &keys)? {
-            out.statements.push(s.sql);
+            statements.push(s.sql);
         }
     } else if !keys.is_empty() {
         out.warnings
             .push(format!("{} rows only in the target are kept.", keys.len()));
     }
-    Ok(())
+    Ok(statements)
 }
 
 fn value(v: Option<&String>) -> Value<'_> {
@@ -826,9 +836,9 @@ mod tests {
         assert_eq!(
             d.statements,
             [
-                "DELETE FROM \"t\" WHERE id = 4",
                 "UPDATE \"t\" SET name = 'b' WHERE id = 2",
                 "INSERT INTO \"t\" (id, name, n) VALUES (3, 'c', NULL)",
+                "DELETE FROM \"t\" WHERE id = 4",
             ]
         );
         assert_eq!(
@@ -918,6 +928,71 @@ mod tests {
         .unwrap();
         assert_eq!(d.removed, 3);
         assert_eq!(d.statements, ["DELETE FROM t WHERE id IN (3, 2, 1)"]);
+    }
+
+    #[test]
+    fn deletes_run_after_the_update_that_repoints_a_surviving_child() {
+        // Target: 3 is a root and 7 is its child. Source drops 3 and makes 7 a root.
+        let d = diff(
+            Dialect::Postgres,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (
+                vec![row(&[Some("7"), None])],
+                vec![row(&[Some("3"), None]), row(&[Some("7"), Some("3")])],
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            d.statements,
+            [
+                "UPDATE t SET parent = NULL WHERE id = 7",
+                "DELETE FROM t WHERE id = 3"
+            ]
+        );
+        assert_eq!(d.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn no_cycle_warning_for_target_rows_that_are_kept() {
+        // The rows only in the target refer to each other, but they are not deleted.
+        let d = diff(
+            Dialect::Postgres,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (
+                Vec::new(),
+                vec![row(&[Some("1"), Some("2")]), row(&[Some("2"), Some("1")])],
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(
+            d.warnings.iter().all(|w| !w.contains("cycle")),
+            "{:?}",
+            d.warnings
+        );
+        // Asked to delete, the cycle is reported.
+        let d = diff(
+            Dialect::Postgres,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (
+                Vec::new(),
+                vec![row(&[Some("1"), Some("2")]), row(&[Some("2"), Some("1")])],
+            ),
+            true,
+        )
+        .unwrap();
+        assert!(
+            d.warnings.iter().any(|w| w.contains("cycle")),
+            "{:?}",
+            d.warnings
+        );
     }
 
     #[test]
@@ -1261,9 +1336,9 @@ mod tests {
         assert_eq!(
             d.statements,
             [
-                "DELETE FROM \"t\" WHERE cod = 'c'",
                 "UPDATE \"t\" SET title = 'x' WHERE cod = 'a'",
                 "INSERT INTO \"t\" (cod, title) VALUES ('b', 'y')",
+                "DELETE FROM \"t\" WHERE cod = 'c'",
             ]
         );
         // The differences are shown with the source's names.

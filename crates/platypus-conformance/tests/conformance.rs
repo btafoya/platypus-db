@@ -9611,6 +9611,61 @@ async fn syncs_a_deleted_parent_after_its_child_is_repointed() {
     }
 }
 
+/// A single table that refers to itself: the target has 3 (root) and 7 (child of 3); the source
+/// drops 3 and makes 7 a root. The delete of 3 must come after the update of 7.
+#[tokio::test]
+async fn syncs_a_self_referencing_table_deleting_a_repointed_parent() {
+    use platypus_sql::Dialect;
+    use platypus_transfer::compare::{CompareOptions, TableRef, compare_data};
+    use platypus_transfer::sync::apply_statements;
+
+    let _serial = SERIAL.lock().await;
+    for b in backends().await {
+        if b.name != "postgres" {
+            continue;
+        }
+        let conn = b.connect().await;
+        let conn = &*conn;
+        run(conn, "DROP SCHEMA IF EXISTS conf_selfdel CASCADE")
+            .await
+            .unwrap();
+        run(conn, "CREATE SCHEMA conf_selfdel").await.unwrap();
+        for sql in [
+            "CREATE TABLE conf_selfdel.src (id int PRIMARY KEY, parent_id int)",
+            "CREATE TABLE conf_selfdel.dst (id int PRIMARY KEY, parent_id int REFERENCES conf_selfdel.dst (id))",
+            "INSERT INTO conf_selfdel.src VALUES (7, NULL)",
+            "INSERT INTO conf_selfdel.dst VALUES (3, NULL), (7, 3)",
+        ] {
+            run(conn, sql).await.unwrap();
+        }
+        let table = |name: &str| TableRef {
+            schema: "conf_selfdel".to_owned(),
+            name: name.to_owned(),
+        };
+        let (src, dst) = (table("src"), table("dst"));
+        let options = CompareOptions {
+            key: Some(vec!["id".to_owned()]),
+            delete_missing: true,
+            ..CompareOptions::default()
+        };
+        let diff = compare_data(conn, conn, Dialect::Postgres, (&src, &dst), &options)
+            .await
+            .unwrap();
+        assert_eq!((diff.changed, diff.removed), (1, 1), "{diff:?}");
+        apply_statements(conn, &diff.statements)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}: {:?}", diff.statements));
+        let ids = collect(
+            &b,
+            conn,
+            "SELECT string_agg(id::text || ':' || coalesce(parent_id::text, '-'), ',' ORDER BY id) FROM conf_selfdel.dst",
+        )
+        .await;
+        assert_eq!(cell(&ids[0], 0, 0).as_deref(), Some("7:-"));
+        run(conn, "DROP SCHEMA conf_selfdel CASCADE").await.unwrap();
+    }
+}
+
 /// "Generate DDL" on a schema of hundreds of tables: the DDL read together is the one read a
 /// table at a time, in far fewer queries. Prints both times (`-- --nocapture`).
 #[tokio::test]
