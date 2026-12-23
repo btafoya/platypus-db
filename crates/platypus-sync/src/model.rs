@@ -19,6 +19,9 @@ pub const PROFILE: &str = "profile/";
 pub const PROJECT: &str = "project/";
 pub const RAIL_FOLDER: &str = "railfolder/";
 pub const SCRIPT: &str = "script/";
+/// A saved comparison profile, `compare/<uuid>`. The value is the profile as the app keeps
+/// it; this crate only needs it to be an object whose `id` is the key's uuid.
+pub const COMPARE: &str = "compare/";
 
 /// One synchronised thing: a setting, a connection, a project, a script…
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

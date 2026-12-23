@@ -1,5 +1,5 @@
 //! End-to-end encrypted sync through a folder: settings, connections without passwords,
-//! projects and scripts in one file (`platypus-sync.bin`) sealed with a sync passphrase that
+//! projects, scripts and comparison profiles in one file (`platypus-sync.bin`) sealed with a sync passphrase that
 //! is not the master password. The passphrase is kept in the keychain (or the vault) beside
 //! the passwords; the folder, the interval and the run-at-start choice are settings under
 //! `sync.` (which stay on the machine). What the last sync knew, to tell a change on both
@@ -25,7 +25,9 @@ use tauri::State;
 use uuid::Uuid;
 
 use super::{AppState, lock};
+use crate::compare_profiles::{CompareProfile, CompareProfiles};
 use crate::error::{CommandError, CommandResult};
+use crate::scheduler::Scheduler;
 
 /// Where the sync passphrase was kept before each profile had its own (see
 /// [`AppState::passphrase_id`]): one name for every profile on the computer, so that a portable
@@ -297,7 +299,11 @@ pub fn sync_clear_conflicts(state: State<'_, AppState>) -> CommandResult<SyncSta
 /// Merges this machine's data with the sync file, both ways. Wrong passphrase, a file from a
 /// newer app, a damaged file or a missing folder stop it before anything is changed.
 #[tauri::command]
-pub async fn sync_now(state: State<'_, AppState>) -> CommandResult<SyncReport> {
+pub async fn sync_now(
+    state: State<'_, AppState>,
+    compares: State<'_, CompareProfiles>,
+    scheduler: State<'_, Scheduler>,
+) -> CommandResult<SyncReport> {
     let _running = RUNNING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -322,6 +328,12 @@ pub async fn sync_now(state: State<'_, AppState>) -> CommandResult<SyncReport> {
             settings,
             &Run {
                 scripts: &scripts,
+                compares: &compares,
+                compare_in_use: &|id| scheduler.using_compare(id).is_some(),
+                compare_saved: &|p| {
+                    scheduler
+                        .follow_compare(p.id, (p.source.connection_id, p.source.database.clone()));
+                },
                 folder: &folder,
                 passphrase: secret.expose(),
                 machine: &machine_name(),
@@ -345,6 +357,11 @@ pub async fn sync_now(state: State<'_, AppState>) -> CommandResult<SyncReport> {
 /// What a run needs besides the stores.
 struct Run<'a> {
     scripts: &'a Path,
+    compares: &'a CompareProfiles,
+    /// Whether a scheduled task here runs the comparison profile.
+    compare_in_use: &'a dyn Fn(Uuid) -> bool,
+    /// Called for each comparison profile taken in, so the tasks that run it follow it.
+    compare_saved: &'a dyn Fn(&CompareProfile),
     folder: &'a Path,
     passphrase: &'a str,
     machine: &'a str,
@@ -360,9 +377,20 @@ struct Current {
     withheld: Withheld,
 }
 
-fn current_values(store: &ConnectionStore, settings: &SettingsStore, scripts: &Path) -> Current {
+fn current_values(
+    store: &ConnectionStore,
+    settings: &SettingsStore,
+    scripts: &Path,
+    compares: &CompareProfiles,
+) -> Current {
     let mut values = collect::setting_values(settings.all());
     values.extend(collect::workspace_values(store));
+    let profiles: Vec<Value> = compares
+        .list()
+        .iter()
+        .filter_map(|p| serde_json::to_value(p).ok())
+        .collect();
+    values.extend(collect::compare_values(&profiles));
     let mut scopes = vec!["all".to_owned()];
     scopes.extend(
         store
@@ -390,7 +418,7 @@ fn describe(key: &str, items: &BTreeMap<String, Item>) -> (String, String) {
             .split_once('/')
             .map_or(rest, |(_, path)| path)
             .to_owned(),
-        "connection" | "project" | "profile" | "railfolder" => items
+        "connection" | "project" | "profile" | "railfolder" | "compare" => items
             .get(key)
             .and_then(|i| i.value.get("name"))
             .and_then(Value::as_str)
@@ -427,9 +455,9 @@ fn conflict_info(c: &Conflict, items: &BTreeMap<String, Item>, at: i64) -> Confl
 fn apply(
     store: &mut ConnectionStore,
     settings: &mut SettingsStore,
-    scripts: &Path,
+    run: &Run<'_>,
     plan: Plan,
-) -> Result<usize, SyncError> {
+) -> Result<(usize, usize), SyncError> {
     let invalid = |e: platypus_store::StoreError| SyncError::Invalid(e.to_string());
     let b = &plan.batch;
     let applied = b.connections.len()
@@ -441,13 +469,41 @@ fn apply(
         + b.remove_network_profiles.len()
         + b.remove_project_folders.len()
         + plan.settings.len()
-        + plan.scripts.len();
+        + plan.scripts.len()
+        + plan.compares.len();
+    let mut applied = applied;
+    let mut kept = 0;
     store.apply_batch(plan.batch).map_err(invalid)?;
     for (key, value) in plan.settings {
         settings.set(&key, value).map_err(invalid)?;
     }
-    collect::apply_scripts(scripts, &plan.scripts)?;
-    Ok(applied)
+    collect::apply_scripts(run.scripts, &plan.scripts)?;
+    let compare_error = |e: String| SyncError::Invalid(e);
+    for op in plan.compares {
+        match op.value.map(serde_json::from_value::<CompareProfile>) {
+            Some(Ok(profile)) => {
+                let saved = run.compares.apply_synced(profile).map_err(compare_error)?;
+                (run.compare_saved)(&saved);
+            }
+            // A profile this build cannot read: left as it is.
+            Some(Err(_)) => {
+                kept += 1;
+                applied -= 1;
+            }
+            None => {
+                let gone = run
+                    .compares
+                    .remove_synced(op.id, run.compare_in_use)
+                    .map_err(compare_error)?;
+                if !gone {
+                    // A scheduled task runs it: it stays, and the next run offers it again.
+                    kept += 1;
+                    applied -= 1;
+                }
+            }
+        }
+    }
+    Ok((applied, kept))
 }
 
 /// How many times a run reads and merges again when another machine wrote the file while it
@@ -475,7 +531,7 @@ fn run_racing(
     state: &mut SyncState,
     merged_hook: &mut dyn FnMut(),
 ) -> Result<SyncReport, SyncError> {
-    let current = current_values(store, settings, run.scripts);
+    let current = current_values(store, settings, run.scripts, run.compares);
     let local = collect::local_items(
         &current.values,
         &current.times,
@@ -487,7 +543,8 @@ fn run_racing(
     let (remote_items, merged) = merge_settled(&local, run, state, &current.withheld, merged_hook)?;
     let plan = collect::plan(&merged.apply, store);
     let skipped = plan.skipped.len();
-    let applied = apply(store, settings, run.scripts, plan)?;
+    let (applied, kept) = apply(store, settings, run, plan)?;
+    let skipped = skipped + kept;
     let written = merged.items != remote_items;
     let mut confirmed = None;
     if written {
@@ -601,6 +658,7 @@ mod tests {
 
     /// A machine: its connections file, settings and scripts folder.
     struct Machine {
+        compares: CompareProfiles,
         store: ConnectionStore,
         settings: SettingsStore,
         scripts: PathBuf,
@@ -612,6 +670,7 @@ mod tests {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         Machine {
+            compares: CompareProfiles::open(Some(dir.join("compare-profiles.json"))),
             store: ConnectionStore::open(
                 dir.join("connections.toml"),
                 Arc::new(MemorySecrets::default()),
@@ -630,6 +689,9 @@ mod tests {
             &mut m.settings,
             &Run {
                 scripts: &m.scripts,
+                compares: &m.compares,
+                compare_in_use: &|_| false,
+                compare_saved: &|_| {},
                 folder,
                 passphrase: "pass",
                 machine: m.name,
@@ -736,6 +798,9 @@ mod tests {
             &mut m.settings,
             &Run {
                 scripts: &m.scripts,
+                compares: &m.compares,
+                compare_in_use: &|_| false,
+                compare_saved: &|_| {},
                 folder,
                 passphrase: "pass",
                 machine: m.name,
@@ -808,6 +873,101 @@ mod tests {
         );
         let again = sync(&mut b, &folder, 4_000).unwrap();
         assert!(again.applied == 0 && !again.written, "{again:?}");
+    }
+
+    fn compare(name: &str) -> CompareProfile {
+        let side = |schema: &str| crate::compare_profiles::Side {
+            connection_id: Uuid::new_v4(),
+            database: None,
+            schema: schema.to_owned(),
+            table: None,
+        };
+        CompareProfile {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            kind: crate::compare_profiles::CompareKind::Schema,
+            source: side("public"),
+            target: side("staging"),
+            output: None,
+            excluded: Vec::new(),
+            detect_renames: false,
+            data: None,
+        }
+    }
+
+    #[test]
+    fn comparison_profiles_travel_edits_and_deletions() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, mut b, folder) = pair(root.path());
+        let p = a.compares.put(compare("Nightly"), |_| true).unwrap();
+        sync(&mut a, &folder, 1_000).unwrap();
+        let report = sync(&mut b, &folder, 2_000).unwrap();
+        assert_eq!(report.applied, 1, "{report:?}");
+        assert_eq!(
+            b.compares.get(p.id),
+            Some(p.clone()),
+            "connections need not exist here"
+        );
+        // An edit on B comes back to A.
+        let mut edited = p.clone();
+        edited.detect_renames = true;
+        b.compares.put(edited, |_| true).unwrap();
+        sync(&mut b, &folder, 3_000).unwrap();
+        sync(&mut a, &folder, 4_000).unwrap();
+        assert!(a.compares.get(p.id).unwrap().detect_renames);
+        // Settled.
+        let again = sync(&mut b, &folder, 5_000).unwrap();
+        assert!(again.applied == 0 && !again.written, "{again:?}");
+        // A deletes: the tombstone removes it on B.
+        a.compares.delete(p.id).unwrap();
+        sync(&mut a, &folder, 6_000).unwrap();
+        sync(&mut b, &folder, 7_000).unwrap();
+        assert!(b.compares.list().is_empty());
+    }
+
+    #[test]
+    fn a_profile_a_task_runs_is_not_removed_and_a_name_clash_is_renamed() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, mut b, folder) = pair(root.path());
+        let p = a.compares.put(compare("Nightly"), |_| true).unwrap();
+        // B already has another profile of that name.
+        let other = b.compares.put(compare("nightly"), |_| true).unwrap();
+        sync(&mut a, &folder, 1_000).unwrap();
+        sync(&mut b, &folder, 2_000).unwrap();
+        assert_eq!(b.compares.get(p.id).unwrap().name, "Nightly (2)");
+        assert_eq!(b.compares.get(other.id).unwrap().name, "nightly");
+        // The rename is B's edit: it goes back to A, so that A's deletion below is not a
+        // conflict with an edit.
+        sync(&mut b, &folder, 2_200).unwrap();
+        sync(&mut a, &folder, 2_500).unwrap();
+        assert!(
+            a.compares
+                .get(p.id)
+                .unwrap()
+                .name
+                .starts_with("Nightly (2)")
+        );
+        // A deletes; a task on B runs the profile, so it stays there.
+        a.compares.delete(p.id).unwrap();
+        sync(&mut a, &folder, 3_000).unwrap();
+        let report = run(
+            &mut b.store,
+            &mut b.settings,
+            &Run {
+                scripts: &b.scripts,
+                compares: &b.compares,
+                compare_in_use: &|id| id == p.id,
+                compare_saved: &|_| {},
+                folder: &folder,
+                passphrase: "pass",
+                machine: "B",
+                now: 4_000,
+            },
+            &mut b.state,
+        )
+        .unwrap();
+        assert_eq!(report.skipped, 1, "{report:?}");
+        assert!(b.compares.get(p.id).is_some());
     }
 
     #[test]
@@ -1112,6 +1272,9 @@ mod tests {
             &mut b.settings,
             &Run {
                 scripts: &b.scripts,
+                compares: &b.compares,
+                compare_in_use: &|_| false,
+                compare_saved: &|_| {},
                 folder: &folder,
                 passphrase: "wrong",
                 machine: "B",

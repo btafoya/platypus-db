@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use crate::merge::Change;
 use crate::model::{
-    BaseEntry, CONNECTION, Item, PROFILE, PROJECT, RAIL_FOLDER, SCRIPT, SETTING, fingerprint,
+    BaseEntry, COMPARE, CONNECTION, Item, PROFILE, PROJECT, RAIL_FOLDER, SCRIPT, SETTING,
+    fingerprint,
 };
 use crate::portable::{ShareConnection, ShareProfile};
 use crate::{Result, SyncError};
@@ -161,6 +162,22 @@ pub fn shared_keys(store: &ConnectionStore) -> Withheld {
     out
 }
 
+/// Comparison profiles (already as JSON, as the app keeps them) as `compare/<id>` values.
+/// A value that is not an object with a uuid `id` is left out.
+#[must_use]
+pub fn compare_values(profiles: &[Value]) -> BTreeMap<String, Value> {
+    profiles
+        .iter()
+        .filter_map(|v| {
+            let id = v
+                .get("id")?
+                .as_str()
+                .and_then(|i| Uuid::parse_str(i).ok())?;
+            v.is_object().then(|| (format!("{COMPARE}{id}"), v.clone()))
+        })
+        .collect()
+}
+
 /// Serialising without naming each type twice.
 mod erased {
     use serde::Serialize;
@@ -281,6 +298,14 @@ pub struct ScriptOp {
     pub connection: Option<Uuid>,
 }
 
+/// A comparison profile to save or delete.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompareOp {
+    pub id: Uuid,
+    /// The profile as JSON; `None` deletes it.
+    pub value: Option<Value>,
+}
+
 /// What a merge asks of this machine, in terms of its stores.
 #[derive(Debug, Default)]
 pub struct Plan {
@@ -288,6 +313,7 @@ pub struct Plan {
     /// Settings to set (`Some`) or remove (`None`), by dotted key.
     pub settings: Vec<(String, Option<toml::Value>)>,
     pub scripts: Vec<ScriptOp>,
+    pub compares: Vec<CompareOp>,
     /// Keys whose value could not be read (a damaged item): they are left as they are.
     pub skipped: Vec<String>,
 }
@@ -355,6 +381,20 @@ fn put(plan: &mut Plan, key: &str, item: &Item, store: &ConnectionStore) {
         if let Some(folder) = parse::<ProjectFolder>(item, key, plan) {
             plan.batch.project_folders.push(folder);
         }
+    } else if let Some(id) = key
+        .strip_prefix(COMPARE)
+        .and_then(|i| Uuid::parse_str(i).ok())
+    {
+        if item.value.is_object()
+            && item.value.get("id").and_then(Value::as_str) == Some(&id.to_string())
+        {
+            plan.compares.push(CompareOp {
+                id,
+                value: Some(item.value.clone()),
+            });
+        } else {
+            plan.skipped.push(key.to_owned());
+        }
     } else if let Some(rest) = key.strip_prefix(SCRIPT) {
         let scope = rest.split_once('/').map_or(rest, |(s, _)| s);
         if !Uuid::parse_str(scope).is_ok_and(|p| is_shared_project(store, p)) {
@@ -413,6 +453,8 @@ fn remove(plan: &mut Plan, key: &str, store: &ConnectionStore) {
         }
     } else if let Some(id) = id(RAIL_FOLDER) {
         plan.batch.remove_project_folders.push(id);
+    } else if let Some(id) = id(COMPARE) {
+        plan.compares.push(CompareOp { id, value: None });
     } else if let Some((scope, path)) = key.strip_prefix(SCRIPT).and_then(|r| r.split_once('/')) {
         if Uuid::parse_str(scope).is_ok_and(|p| is_shared_project(store, p)) {
             return;
@@ -689,6 +731,74 @@ mod tests {
         ];
         let plan = plan(&changes, &store);
         assert!(plan.batch.remove_projects.is_empty() && plan.scripts.is_empty());
+    }
+
+    #[test]
+    fn compare_profiles_become_put_and_remove_ops() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::open(
+            dir.path().join("c.toml"),
+            std::sync::Arc::new(platypus_store::MemorySecrets::default()),
+        )
+        .unwrap();
+        let id = Uuid::new_v4();
+        let profile = json!({"id": id, "name": "x"});
+        let values = compare_values(&[profile.clone(), json!({"name": "no id"}), json!("text")]);
+        assert_eq!(
+            values.keys().collect::<Vec<_>>(),
+            [&format!("compare/{id}")]
+        );
+        let other = Uuid::new_v4();
+        let changes = [
+            Change::Put {
+                key: format!("compare/{id}"),
+                item: Item::live(profile.clone(), 1, "B"),
+            },
+            Change::Put {
+                key: format!("compare/{other}"),
+                item: Item::live(profile.clone(), 1, "B"),
+            },
+            Change::Put {
+                key: format!("compare/{id}x"),
+                item: Item::live(profile.clone(), 1, "B"),
+            },
+            Change::Put {
+                key: format!("compare/{other}"),
+                item: Item::live(json!([1]), 1, "B"),
+            },
+            Change::Remove {
+                key: format!("compare/{other}"),
+            },
+        ];
+        let plan = plan(&changes, &store);
+        assert_eq!(
+            plan.compares,
+            [
+                CompareOp {
+                    id,
+                    value: Some(profile)
+                },
+                CompareOp {
+                    id: other,
+                    value: None
+                },
+            ]
+        );
+        assert_eq!(plan.skipped.len(), 2, "{:?}", plan.skipped);
+        // A profile deleted here travels as a tombstone.
+        let base = BTreeMap::from([(
+            format!("compare/{id}"),
+            BaseEntry::of(&Item::live(json!({"id": id}), 10, "OLD")),
+        )]);
+        let items = local_items(
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &base,
+            &Withheld::default(),
+            "ME",
+            99,
+        );
+        assert!(items[&format!("compare/{id}")].deleted);
     }
 
     #[test]

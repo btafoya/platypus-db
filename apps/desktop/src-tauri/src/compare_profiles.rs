@@ -238,6 +238,47 @@ impl CompareProfiles {
         Ok(())
     }
 
+    /// Takes in a profile that came through the sync: replaces the one with its id, or adds
+    /// it. A name another profile has (ignoring case) gets a ` (2)`, ` (3)`… suffix. No
+    /// connection is checked: a profile whose connection is missing stays listed as unusable.
+    pub fn apply_synced(&self, mut profile: CompareProfile) -> Result<CompareProfile, String> {
+        profile.name = profile.name.trim().into();
+        let mut saved = lock(&self.saved);
+        let taken = |name: &str| {
+            let lower = name.to_lowercase();
+            saved
+                .profiles
+                .iter()
+                .any(|p| p.id != profile.id && p.name.to_lowercase() == lower)
+        };
+        if taken(&profile.name) {
+            let base = profile.name.clone();
+            profile.name = (2..10_000)
+                .map(|n| format!("{base} ({n})"))
+                .find(|name| !taken(name))
+                .unwrap_or(base);
+        }
+        let mut profiles = saved.profiles.clone();
+        match profiles.iter_mut().find(|p| p.id == profile.id) {
+            Some(old) => *old = profile.clone(),
+            None => profiles.push(profile.clone()),
+        }
+        let updated = Saved { profiles };
+        self.write(&updated)?;
+        *saved = updated;
+        Ok(profile)
+    }
+
+    /// Deletes a profile the sync removed elsewhere, unless `in_use` says a scheduled task
+    /// runs it here: then it stays. Returns whether it was deleted.
+    pub fn remove_synced(&self, id: Uuid, in_use: impl Fn(Uuid) -> bool) -> Result<bool, String> {
+        if in_use(id) {
+            return Ok(false);
+        }
+        self.delete(id)?;
+        Ok(true)
+    }
+
     /// Deletes the profile `id`.
     pub fn delete(&self, id: Uuid) -> Result<(), String> {
         let mut saved = lock(&self.saved);
@@ -292,6 +333,42 @@ mod tests {
         );
         let profile: CompareProfile = serde_json::from_str(&json).unwrap();
         assert!(!profile.detect_renames);
+    }
+
+    #[test]
+    fn synced_profiles_replace_by_id_and_rename_on_a_name_clash() {
+        let list = CompareProfiles::open(None);
+        let mine = list.put(profile("Nightly"), |_| true).unwrap();
+        let mut incoming = profile("nightly ");
+        let kept = list.apply_synced(incoming.clone()).unwrap();
+        assert_eq!(kept.name, "nightly (2)");
+        incoming.id = Uuid::new_v4();
+        assert_eq!(
+            list.apply_synced(incoming).unwrap().name,
+            "nightly (2)".replace("(2)", "(3)")
+        );
+        // The same id replaces, keeping its own name.
+        let mut edited = kept.clone();
+        edited.detect_renames = true;
+        assert_eq!(list.apply_synced(edited).unwrap().name, "nightly (2)");
+        assert_eq!(list.list().len(), 3);
+        assert!(list.get(kept.id).unwrap().detect_renames);
+        // A missing connection does not stop it.
+        assert!(list.get(mine.id).is_some());
+    }
+
+    #[test]
+    fn a_synced_removal_keeps_a_profile_a_task_runs() {
+        let list = CompareProfiles::open(None);
+        let p = list.put(profile("A"), |_| true).unwrap();
+        assert!(!list.remove_synced(p.id, |_| true).unwrap());
+        assert!(list.get(p.id).is_some());
+        assert!(list.remove_synced(p.id, |_| false).unwrap());
+        assert!(list.get(p.id).is_none());
+        assert!(
+            list.remove_synced(p.id, |_| false).unwrap(),
+            "already gone is fine"
+        );
     }
 
     fn everything(_: Uuid) -> bool {
