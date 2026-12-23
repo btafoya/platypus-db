@@ -170,10 +170,9 @@ pub(super) fn changed_column_type(
 ) -> Option<(String, String, String)> {
     let (from, to) = (source.columns.as_ref()?, target.columns.as_ref()?);
     let key = |schema: &str, ty: &str| {
-        let ty = ty.to_lowercase();
         let schema = schema.to_lowercase();
-        ty.replace(&format!("\"{schema}\"."), "")
-            .replace(&format!("{schema}."), "")
+        let ty = strip_qualifier(&ty.to_lowercase(), &format!("\"{schema}\"."));
+        strip_qualifier(&ty, &format!("{schema}."))
     };
     from.iter().find_map(|new| {
         let old = to.iter().find(|c| c.name == new.name)?;
@@ -185,6 +184,28 @@ pub(super) fn changed_column_type(
             )
         })
     })
+}
+
+/// `text` without `qualifier` (a schema and its dot) where it stands as a whole qualifier: at the
+/// start or after a character that cannot be part of a name, so `meta.mood` keeps its `meta.`
+/// when the schema is `a`.
+fn strip_qualifier(text: &str, qualifier: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(qualifier) {
+        let before = rest[..at]
+            .chars()
+            .next_back()
+            .or_else(|| out.chars().next_back());
+        let joined = before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '"'));
+        out.push_str(&rest[..at]);
+        if joined {
+            out.push_str(qualifier);
+        }
+        rest = &rest[at + qualifier.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn rewritten_warning(schemas: Schemas<'_>) -> String {
@@ -463,6 +484,35 @@ fn alter_sequence(dialect: Dialect, qualified: &str, o: &SequenceOptions) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object_compare::ViewColumn;
+
+    fn view_with(ty: &str) -> ObjectDef {
+        ObjectDef {
+            columns: Some(vec![ViewColumn {
+                name: "m".to_owned(),
+                data_type: ty.to_owned(),
+            }]),
+            ..def(ObjectKind::View, "v", None, "")
+        }
+    }
+
+    #[test]
+    fn a_schema_is_stripped_from_a_type_only_as_a_whole_qualifier() {
+        let schemas = Schemas {
+            source: "a",
+            target: "b",
+        };
+        // `a.mood` is `mood` in the schema `a`; `meta.mood` is another type that merely ends
+        // in the letter of the schema.
+        assert!(changed_column_type(schemas, &view_with("a.mood"), &view_with("b.mood")).is_none());
+        assert!(
+            changed_column_type(schemas, &view_with("\"a\".mood"), &view_with("mood")).is_none()
+        );
+        assert!(
+            changed_column_type(schemas, &view_with("meta.mood"), &view_with("mood")).is_some()
+        );
+        assert_eq!(strip_qualifier("meta.mood", "a."), "meta.mood");
+    }
 
     fn def(kind: ObjectKind, name: &str, parent: Option<&str>, ddl: &str) -> ObjectDef {
         ObjectDef {
