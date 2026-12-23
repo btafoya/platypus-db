@@ -132,6 +132,7 @@ blocco cade.
 | T — Revisione UX | ✅ completato |
 | U — Esportazione delle connessioni | ✅ completato |
 | V — Gestione dei database | 🔒 Claude · claude/database-management-ui-plan-qwwh7w · 2026-11-17 |
+| W — Confronto schemi e sincronizzazione dati | libero |
 | Progetti (spazi di lavoro) | ✅ fatto (parte B) |
 
 ### Gruppo A — Modifica dei dati
@@ -1537,6 +1538,64 @@ duplicare tipi o metodi.
 | **MongoDB, Redis, Cassandra, Search**: gestione dei database/keyspace/indici con le stesse finestre | P3 | N |
 | Documentazione: [FEATURES.md](../user/FEATURES.md), `EXTENDING.md` (come un driver espone `database_admin`) | P2 | P |
 
+### Gruppo W — Confronto schemi e sincronizzazione dati (stile Navicat)
+
+**Stato: da fare.** Il confronto schemi (`platypus-schema/src/compare.rs`, *Compare with…*) e il confronto
+dati (`platypus_transfer::compare`, *Compare data with…*) esistono già (gruppo I). Questo gruppo
+chiude i vuoti rispetto a *Structure Synchronization* e *Data Synchronization* di Navicat.
+Oggi il confronto schemi vede solo le tabelle (viste, routine, trigger e sequenze no), mostra solo
+uno script che si apre nell'editor della destinazione, senza elenco delle differenze da spuntare e
+senza applicarlo dal dialog; il confronto dati lavora su una sola coppia di tabelle, con chiave
+primaria o unica, e produce uno script da aprire nell'editor.
+
+**Decisioni prese.**
+- **Oggetti confrontati oltre alle tabelle:** viste (anche materializzate), routine (funzioni e
+  procedure), trigger e sequenze.
+- **Database:** gli stessi dei form di creazione oggetti (`ObjectFormDialog`): PostgreSQL,
+  MySQL/MariaDB, SQLite, SQL Server, Oracle, DuckDB.
+- **Risultato:** elenco di differenze con caselle (nuovo, cambiato, solo nella destinazione) e
+  definizione di origine e destinazione affiancate; l'anteprima dello script segue le caselle; lo
+  script si apre nell'editor oppure si applica dal dialog, con conferma.
+- **Sincronizzazione dati:** applicazione diretta in una transazione con ripristino in caso di
+  errore, scelta della chiave di abbinamento e mappatura delle colonne, sincronizzazione di uno
+  schema intero in una sola esecuzione.
+- **Fuori da questo giro:** profili di confronto salvati e pianificazione (P3 sotto).
+
+**Prima di scrivere codice** si controlla cosa riusare di `platypus-schema` (`compare`, `diff`,
+`ddl`, `create_object`, `objects`), di `Connection::object_ddl`/`objects_ddl` e di
+`platypus_transfer::compare`, e che non esista già su `main` o sui branch degli altri gruppi.
+
+**Area:** `crates/platypus-schema/` (modello e confronto degli oggetti), `crates/platypus-transfer/`
+(confronto dati, applicazione), i comandi Tauri, `apps/desktop/src/schema/` (`CompareDialog`,
+`DataCompareDialog`) e le sezioni di `crates/platypus-conformance`
+**Dipende da:** I (confronto esistente), L (protezioni di sola lettura e produzione); nessun
+gruppo aperto
+
+| Funzionalità | Prio | Origine |
+|---|---|---|
+| **Modello degli oggetti** in `platypus-schema`: viste, routine, trigger e sequenze letti per dialetto dal catalogo (riuso di `object_ddl`) e confrontati con il testo normalizzato (spazi, virgolette, maiuscole delle parole chiave), con il testo originale accanto | P1 | D |
+| **Elenco delle differenze**: `compare` restituisce una lista di modifiche (oggetto, tipo, definizione di origine e di destinazione, frammento di script) invece di un solo script; lo script si compone dalle modifiche scelte | P1 | D |
+| **Ordine per dipendenze**: sequenze, tabelle, viste, routine, trigger; eliminazioni in ordine inverso; dipendenze circolari segnalate, non indovinate | P1 | D |
+| **Script per dialetto**: `CREATE OR REPLACE` dove il database lo permette, elimina e ricrea dove no (vincoli del form di creazione: sequenze solo su MariaDB per MySQL, `CREATE OR REPLACE TRIGGER` di PostgreSQL dalla 14, funzione `<trigger>_fn`) | P1 | D |
+| **Dialog di confronto rifatto**: albero per tipo di oggetto con caselle, definizione di origine e destinazione affiancate, anteprima dello script che segue le caselle | P1 | D |
+| **Applica dal dialog**: pulsante accanto a "Open in editor"; esegue gli statement uno a uno, si ferma al primo errore e dice quale; bloccato su connessioni di sola lettura, con le protezioni di produzione e conferma scritta per le eliminazioni | P1 | L |
+| **Sincronizzazione dati con applicazione diretta**: INSERT, UPDATE e DELETE sulla destinazione in una transazione, con anteprima e ripristino se un statement fallisce; stesse protezioni dell'editor | P1 | D |
+| **Scelta della chiave** di abbinamento (non solo PK) e **mappatura delle colonne** con nomi diversi; colonne escluse dal confronto | P2 | D |
+| **Sincronizzazione di uno schema intero**: tabelle abbinate per nome, riepilogo per tabella (uguali, cambiate, solo nell'origine, solo nella destinazione), caselle per scegliere quali sincronizzare, esecuzione nell'ordine delle FK, esito per tabella; le tabelle oltre il limite di 500.000 righe sono saltate e il riepilogo lo dice | P2 | D |
+| **Conformance**: per ogni driver confronta, applica e confronta di nuovo senza più differenze, per ogni tipo di oggetto e per la sincronizzazione dati | P1 | P |
+| **Scenari E2E** corposi: spuntare e togliere differenze, applicare, errore a metà (script fermo e messaggio), sola lettura, sincronizzazione di uno schema, ripristino della transazione | P1 | P |
+| Chiavi esterne, indici e vincoli CHECK delle tabelle già coperti restano com'erano; **colonna rinominata** riconosciuta (stesso tipo e posizione) invece di eliminata e aggiunta, con conferma | P3 | N |
+| **Profili di confronto salvati** (origine, destinazione, oggetti scelti) e riesecuzione con un clic | P3 | D |
+| **Confronto pianificato** con avviso se compaiono differenze (schede di pianificazione del gruppo J) | P3 | N |
+| **Tra database di tipo diverso** (es. PostgreSQL → MySQL) con la traduzione dei tipi | P3 | N |
+| Documentazione: [FEATURES.md](../user/FEATURES.md); `EXTENDING.md` (come un driver espone i suoi oggetti al confronto) | P2 | P |
+
+**Rischi.** *Normalizzazione:* i database riformattano diversamente il testo di viste e routine,
+quindi il rischio principale sono i falsi "cambiato": si confronta il testo normalizzato e si mostra
+quello originale. *Dipendenze:* le viste dipendono da altre viste e da routine, e l'ordine dello
+script deve essere giusto. *Applicazione in produzione:* è una capacità nuova, dietro le protezioni
+esistenti e con conferma scritta per le eliminazioni.
+
 ---
 
 ## 3. Mappa dei conflitti
@@ -1549,6 +1608,7 @@ della fase 0 (un'API piccola), non la condivisione del file.
 | `DataGrid.tsx` | A, B, M | 0.4: estensioni della griglia |
 | Trait `Connection` | C, E, G, J, V | 0.6: capacità opzionali |
 | `platypus-sql` | A, D, H, I, L, V | 0.5: `Dialect` e moduli separati |
+| `platypus-schema`, `platypus-transfer` (confronto) | I, W | Il confronto restituisce una lista di modifiche; il vecchio script si compone da quella |
 | `App.tsx`, tab | C, E, I, J, K, V | 0.3: registro dei tipi di tab |
 | Menu e scorciatoie | tutti | 0.2: registro delle azioni |
 | `ConnectionDialog.tsx` | F, G | Sezioni per driver registrabili |
@@ -1573,6 +1633,7 @@ dell'ondata.
 | **6** | **S** | Collaudo finale di tutta l'app, dopo la revisione grafica | v1.0 | In attesa |
 | **7** | **T**, **U** in parallelo | Revisione dell'usabilità sezione per sezione; esportazione delle connessioni | v1.0 | Da fare |
 | **8** | **V** | Gestione dei database e dei permessi in stile Navicat | v1.1 | Da fare |
+| **9** | **W** | Confronto schemi e sincronizzazione dati in stile Navicat | v1.1 | Da fare |
 
 Per ogni gruppo, la Definition of Done segue quella dell'MVP:
 - test di conformance o E2E per ciò che è stato aggiunto;
