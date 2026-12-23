@@ -20,6 +20,7 @@ use platypus_sql::generated::{Generated, generated_columns};
 use serde::{Deserialize, Serialize};
 
 use crate::import::rows_text;
+use crate::self_ref::{self, SelfRef};
 
 /// Most rows read from each table.
 pub const MAX_ROWS: usize = 500_000;
@@ -145,6 +146,8 @@ pub struct Layout {
     pub key: usize,
     /// The columns that take a value only with an override (identities), by index.
     pub identity: Vec<usize>,
+    /// The foreign keys of the table to itself, by index: rows are written parents first.
+    pub self_refs: Vec<SelfRef>,
 }
 
 /// Compares `from` on `source` with `to` on `target`, both of `dialect`.
@@ -190,7 +193,12 @@ pub async fn compare_data(
         })
         .map(|(i, _)| i)
         .collect();
-    let layout = Layout { identity, ..layout };
+    let (self_refs, unordered) = self_references(&target_details, to, &layout.target_columns);
+    let layout = Layout {
+        identity,
+        self_refs,
+        ..layout
+    };
     let ((mut source_rows, source_kinds), (target_rows, target_kinds)) = futures::try_join!(
         read(
             source,
@@ -236,8 +244,41 @@ pub async fn compare_data(
     )
     .map_err(|e| Error::Other(e.to_string()))?;
     warnings.append(&mut diff.warnings);
+    if unordered && !diff.statements.is_empty() {
+        warnings.push(
+            "The table refers to itself through a key the rows cannot be ordered by: its rows \
+             are written in key order, so a row that refers to one written after it can fail; \
+             fix the order by hand if it does."
+                .to_owned(),
+        );
+    }
     diff.warnings = warnings;
     Ok(diff)
+}
+
+/// The foreign keys of `details` to the table itself, as the indexes of their columns in
+/// `columns` (the target's names), and whether one cannot be used to order rows (it has
+/// several columns, or a column that is not compared).
+fn self_references(
+    details: &TableDetails,
+    table: &TableRef,
+    columns: &[String],
+) -> (Vec<SelfRef>, bool) {
+    let index = |name: &String| columns.iter().position(|c| c == name);
+    let mut refs = Vec::new();
+    let mut unordered = false;
+    for fk in details.foreign_keys.iter().filter(|fk| {
+        fk.ref_table == table.name && (fk.ref_schema.is_empty() || fk.ref_schema == table.schema)
+    }) {
+        match (fk.columns.as_slice(), fk.ref_columns.as_slice()) {
+            ([c], [p]) => match (index(c), index(p)) {
+                (Some(c), Some(p)) => refs.push((c, p)),
+                _ => unordered = true,
+            },
+            _ => unordered = true,
+        }
+    }
+    (refs, unordered)
 }
 
 /// The key and the columns compared: the key `options` chooses or else the source's primary
@@ -346,6 +387,7 @@ pub fn layout(
             columns,
             target_columns,
             identity: Vec::new(),
+            self_refs: Vec::new(),
         },
         warnings,
     ))
@@ -512,7 +554,7 @@ pub fn diff(
         columns: layout.columns.clone(),
         ..DataDiff::default()
     };
-    let mut added = Vec::new();
+    let mut added: Vec<Row> = Vec::new();
     let mut updates = Vec::new();
     let mut identity_changed = false;
     for row in source {
@@ -551,16 +593,31 @@ pub fn diff(
         }
     }
     // The rows only in the target, in key order as read.
-    let mut removed: Vec<Row> = targets.into_keys().collect();
+    let mut removed: Vec<Row> = targets.into_values().collect();
     removed.sort();
-    remove(&mut out, dialect, table, &columns, &removed, delete_missing)?;
-    for (row, set) in &updates {
-        let values: Vec<(usize, Value<'_>)> =
-            set.iter().map(|&i| (i, value(row[i].as_ref()))).collect();
-        let key: Vec<(usize, Option<&str>)> =
-            (0..layout.key).map(|i| (i, row[i].as_deref())).collect();
-        out.statements
-            .push(dml::update(dialect, table, &columns, &values, &key)?);
+    let (delete_order, mut cycle) = deletion_order(&removed, &layout.self_refs);
+    let keys = |rows: &[Row]| -> Vec<Row> { rows.iter().map(key_of).collect() };
+    remove(
+        &mut out,
+        dialect,
+        table,
+        &columns,
+        (&keys(&removed), &keys(&delete_order)),
+        delete_missing,
+    )?;
+    if !layout.self_refs.is_empty() {
+        let (ordered, c) = self_ref::sorted(added, &layout.self_refs);
+        added = ordered;
+        cycle |= c;
+    }
+    let repoints = repoints_to_added(&updates, &added, &layout.self_refs);
+    let update_sql = update_statements(dialect, table, &columns, layout.key, &updates)?;
+    if cycle {
+        out.warnings.push(
+            "Rows of the table refer to each other in a cycle: they are written in key order, \
+             so the foreign key can fail unless the constraint is deferred."
+                .to_owned(),
+        );
     }
     if identity_changed {
         out.warnings.push(
@@ -569,6 +626,43 @@ pub fn diff(
                 .to_owned(),
         );
     }
+    let insert_sql = insert_statements(dialect, table, &columns, layout, &added)?;
+    if repoints {
+        out.statements.extend(insert_sql);
+        out.statements.extend(update_sql);
+    } else {
+        out.statements.extend(update_sql);
+        out.statements.extend(insert_sql);
+    }
+    Ok(out)
+}
+
+fn update_statements(
+    dialect: Dialect,
+    table: &str,
+    columns: &[Column<'_>],
+    key_len: usize,
+    updates: &[(Row, Vec<usize>)],
+) -> std::result::Result<Vec<String>, dml::InvalidValue> {
+    updates
+        .iter()
+        .map(|(row, set)| {
+            let values: Vec<(usize, Value<'_>)> =
+                set.iter().map(|&i| (i, value(row[i].as_ref()))).collect();
+            let key: Vec<(usize, Option<&str>)> =
+                (0..key_len).map(|i| (i, row[i].as_deref())).collect();
+            dml::update(dialect, table, columns, &values, &key)
+        })
+        .collect()
+}
+
+fn insert_statements(
+    dialect: Dialect,
+    table: &str,
+    columns: &[Column<'_>],
+    layout: &Layout,
+    added: &[Row],
+) -> std::result::Result<Vec<String>, dml::InvalidValue> {
     let inserts: Vec<Vec<(usize, Value<'_>)>> = added
         .iter()
         .map(|row| {
@@ -578,14 +672,30 @@ pub fn diff(
                 .collect()
         })
         .collect();
-    out.statements.extend(dml::restore_inserts(
-        dialect,
-        table,
-        &columns,
-        &inserts,
-        &layout.identity,
-    )?);
-    Ok(out)
+    dml::restore_inserts(dialect, table, columns, &inserts, &layout.identity)
+}
+
+/// `removed` in the order they can be deleted (children first), and whether they refer to each
+/// other in a cycle.
+fn deletion_order(removed: &[Row], refs: &[SelfRef]) -> (Vec<Row>, bool) {
+    if refs.is_empty() {
+        return (removed.to_vec(), false);
+    }
+    let (mut ordered, cycle) = self_ref::sorted(removed.to_vec(), refs);
+    ordered.reverse();
+    (ordered, cycle)
+}
+
+/// Whether an update points a row, through one of `refs`, at a row that is inserted.
+fn repoints_to_added(updates: &[(Row, Vec<usize>)], added: &[Row], refs: &[SelfRef]) -> bool {
+    updates.iter().any(|(row, set)| {
+        refs.iter().any(|&(child, parent)| {
+            set.contains(&child)
+                && row[child]
+                    .as_deref()
+                    .is_some_and(|v| added.iter().any(|a| a[parent].as_deref() == Some(v)))
+        })
+    })
 }
 
 /// Counts the rows only in the target (their `keys`) and deletes them if asked.
@@ -594,7 +704,7 @@ fn remove(
     dialect: Dialect,
     table: &str,
     columns: &[Column<'_>],
-    keys: &[Row],
+    (keys, delete_order): (&[Row], &[Row]),
     delete_missing: bool,
 ) -> std::result::Result<(), dml::InvalidValue> {
     out.removed = keys.len() as u64;
@@ -602,7 +712,7 @@ fn remove(
         sample(out, Change::Removed, key.clone(), Vec::new());
     }
     if delete_missing {
-        let keys: Vec<Vec<(usize, Option<&str>)>> = keys
+        let keys: Vec<Vec<(usize, Option<&str>)>> = delete_order
             .iter()
             .map(|k| {
                 k.iter()
@@ -648,6 +758,7 @@ mod tests {
             columns,
             key,
             identity: Vec::new(),
+            self_refs: Vec::new(),
         }
     }
 
@@ -740,6 +851,114 @@ mod tests {
             }]
         );
         assert_eq!(d.warnings, Vec::<String>::new());
+    }
+
+    fn tree(self_refs: Vec<SelfRef>) -> Layout {
+        Layout {
+            self_refs,
+            ..layout(&["id", "parent"], 1)
+        }
+    }
+
+    const TREE_KINDS: [ValueKind; 2] = [ValueKind::Integer, ValueKind::Integer];
+
+    #[test]
+    fn rows_of_a_table_referring_to_itself_are_inserted_parents_first() {
+        let source = vec![
+            row(&[Some("5"), Some("9")]),
+            row(&[Some("9"), None]),
+            row(&[Some("12"), Some("5")]),
+        ];
+        let d = diff(
+            Dialect::Postgres,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (source.clone(), Vec::new()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            d.statements,
+            ["INSERT INTO t (id, parent) VALUES (9, NULL), (5, 9), (12, 5)"]
+        );
+        assert_eq!(d.warnings, Vec::<String>::new());
+        // Without the foreign key the rows stay in key order.
+        let d = diff(
+            Dialect::Postgres,
+            "t",
+            &tree(Vec::new()),
+            &TREE_KINDS,
+            (source, Vec::new()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            d.statements,
+            ["INSERT INTO t (id, parent) VALUES (5, 9), (9, NULL), (12, 5)"]
+        );
+    }
+
+    #[test]
+    fn rows_of_a_subtree_are_deleted_children_first() {
+        let target = vec![
+            row(&[Some("1"), None]),
+            row(&[Some("2"), Some("1")]),
+            row(&[Some("3"), Some("2")]),
+            row(&[Some("4"), None]),
+        ];
+        let d = diff(
+            Dialect::Sqlite,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (vec![row(&[Some("4"), None])], target),
+            true,
+        )
+        .unwrap();
+        assert_eq!(d.removed, 3);
+        assert_eq!(d.statements, ["DELETE FROM t WHERE id IN (3, 2, 1)"]);
+    }
+
+    #[test]
+    fn an_update_pointing_at_an_inserted_row_runs_after_the_insert() {
+        let d = diff(
+            Dialect::Sqlite,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (
+                vec![row(&[Some("1"), Some("8")]), row(&[Some("8"), None])],
+                vec![row(&[Some("1"), None])],
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            d.statements,
+            [
+                "INSERT INTO t (id, parent) VALUES (8, NULL)",
+                "UPDATE t SET parent = 8 WHERE id = 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_referring_to_each_other_in_a_cycle_are_warned_about() {
+        let d = diff(
+            Dialect::Sqlite,
+            "t",
+            &tree(vec![(1, 0)]),
+            &TREE_KINDS,
+            (
+                vec![row(&[Some("1"), Some("2")]), row(&[Some("2"), Some("1")])],
+                Vec::new(),
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(d.statements.len(), 1);
+        assert!(d.warnings[0].contains("cycle"), "{:?}", d.warnings);
     }
 
     #[test]

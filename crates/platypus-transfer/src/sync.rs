@@ -160,18 +160,15 @@ pub fn fk_order(names: Vec<String>, refs: &dyn Fn(&str) -> Vec<String>) -> Vec<S
     done
 }
 
-/// The tables of the target in `names`, referenced ones first, the tables that refer to
-/// themselves, and the tables whose definition could not be read (with the reason): those are
-/// taken as referring to nothing.
+/// The tables of the target in `names`, referenced ones first, and the tables whose definition
+/// could not be read (with the reason): those are taken as referring to nothing.
 struct FkPlan {
     order: Vec<String>,
-    self_referencing: Vec<String>,
     unreadable: Vec<(String, String)>,
 }
 
 async fn in_fk_order(ends: &Ends<'_>, names: Vec<String>) -> FkPlan {
     let mut references = std::collections::HashMap::new();
-    let mut self_referencing = Vec::new();
     let mut unreadable = Vec::new();
     for name in &names {
         let refs: Vec<String> = match ends.target.table_details(ends.target_schema, name).await {
@@ -186,17 +183,10 @@ async fn in_fk_order(ends: &Ends<'_>, names: Vec<String>) -> FkPlan {
                 Vec::new()
             }
         };
-        if refs.contains(name) {
-            self_referencing.push(name.clone());
-        }
         references.insert(name.clone(), refs);
     }
     let order = fk_order(names, &|t| references.get(t).cloned().unwrap_or_default());
-    FkPlan {
-        order,
-        self_referencing,
-        unreadable,
-    }
+    FkPlan { order, unreadable }
 }
 
 /// Compares every table of the source schema with the one of the target of the same name,
@@ -311,16 +301,9 @@ pub async fn schema_data_statements(
     let mut out = Vec::new();
     let plan = in_fk_order(ends, tables.to_vec()).await;
     for name in plan.order {
-        let mut diff = diff_of(ends, &name, &options)
+        let diff = diff_of(ends, &name, &options)
             .await
             .map_err(|e| Error::Other(format!("{name}: {e}")))?;
-        if plan.self_referencing.contains(&name) && !diff.statements.is_empty() {
-            diff.warnings.push(
-                "The table refers to itself: its rows are written in key order, so a row that \
-                 refers to one written after it can fail; fix the order by hand if it does."
-                    .to_owned(),
-            );
-        }
         let deletes = diff
             .statements
             .iter()

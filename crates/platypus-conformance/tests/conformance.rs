@@ -9476,9 +9476,10 @@ async fn syncs_a_deleted_parent_after_its_child_is_repointed() {
         for sql in [
             "INSERT INTO conf_dr_a.p VALUES (1)",
             "INSERT INTO conf_dr_a.c VALUES (1, 1)",
-            "INSERT INTO conf_dr_a.category VALUES (1, NULL), (2, 1)",
+            "INSERT INTO conf_dr_a.category VALUES (1, NULL), (2, 1), (5, 9), (9, NULL)",
             "INSERT INTO conf_dr_b.p VALUES (1), (9)",
             "INSERT INTO conf_dr_b.c VALUES (1, 9)",
+            "INSERT INTO conf_dr_b.category VALUES (20, NULL), (21, 20), (22, 21), (23, 22)",
         ] {
             run(conn, sql).await.unwrap();
         }
@@ -9498,17 +9499,17 @@ async fn syncs_a_deleted_parent_after_its_child_is_repointed() {
             .await
             .unwrap();
         let category = plan.tables.iter().find(|t| t.table == "category").unwrap();
-        assert!(
-            category
-                .warnings
-                .iter()
-                .any(|w| w.contains("refers to itself")),
-            "{:?}",
-            category.warnings
-        );
+        assert_eq!(category.warnings, Vec::<String>::new());
         apply_statements(conn, &plan.statements)
             .await
             .unwrap_or_else(|e| panic!("{e:?}"));
+        let ids = collect(
+            &b,
+            conn,
+            "SELECT string_agg(id::text, ',' ORDER BY id) FROM conf_dr_b.category",
+        )
+        .await;
+        assert_eq!(cell(&ids[0], 0, 0).as_deref(), Some("1,2,5,9"));
         let again = compare_schema_data(&ends, &options).await.unwrap();
         for s in again.iter().filter(|s| s.only_in.is_none()) {
             assert_eq!((s.added, s.changed, s.removed), (0, 0, 0), "{again:?}");
