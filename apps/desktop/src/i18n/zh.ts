@@ -1687,6 +1687,10 @@ const zh: Record<string, string> = {
     "表 {table} 的选项（引擎、字符集、分区、版本控制）不同，无法就地更改：请手动更改。",
   "A disabled (NOCHECK) constraint of {table} has no name of its own: it is created enabled; disable it by hand.":
     "{table} 的一个已禁用（NOCHECK）约束没有自己的名称：它会以启用状态创建；请手动禁用。",
+  "Column {column} of {table} is detected as a rename of {from}: check it. If it is a new column, drop the old one and add the new one by hand.":
+    "表 {table} 的列 {column} 被识别为 {from} 的重命名：请检查。如果它是新列，请手动删除旧列并添加新列。",
+  "The column {column} of {view} changes its type ({old} to {new}): PostgreSQL cannot do that in place.":
+    "视图 {view} 的列 {column} 更改类型（{old} 改为 {new}）：PostgreSQL 无法就地完成。",
   "Drops the table {table}: its rows are lost.": "删除表 {table}：其中的行将丢失。",
   "Creates the sequence {sequence}, which starts at 1: if its columns have values already, move it past them (setval).":
     "创建序列 {sequence}，从 1 开始：如果其列中已有值，请将序列移到这些值之后（setval）。",

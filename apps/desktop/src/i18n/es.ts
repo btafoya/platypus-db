@@ -1687,6 +1687,10 @@ const es: Record<string, string> = {
     "Las opciones de la tabla {table} (motor, juego de caracteres, particionado, versionado) son distintas y no se pueden cambiar en el sitio: cámbialas a mano.",
   "A disabled (NOCHECK) constraint of {table} has no name of its own: it is created enabled; disable it by hand.":
     "Una restricción desactivada (NOCHECK) de {table} no tiene nombre propio: se crea activa; desactívala a mano.",
+  "Column {column} of {table} is detected as a rename of {from}: check it. If it is a new column, drop the old one and add the new one by hand.":
+    "La columna {column} de {table} se detecta como un cambio de nombre de {from}: compruébalo. Si es una columna nueva, elimina la antigua y añade la nueva a mano.",
+  "The column {column} of {view} changes its type ({old} to {new}): PostgreSQL cannot do that in place.":
+    "El tipo de la columna {column} de {view} cambia ({old} a {new}): PostgreSQL no puede hacerlo en el sitio.",
   "Drops the table {table}: its rows are lost.": "Elimina la tabla {table}: sus filas se pierden.",
   "Creates the sequence {sequence}, which starts at 1: if its columns have values already, move it past them (setval).":
     "Crea la secuencia {sequence}, que empieza en 1: si sus columnas ya tienen valores, llévala más allá de ellos (setval).",

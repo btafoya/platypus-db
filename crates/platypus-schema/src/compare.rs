@@ -54,8 +54,8 @@ fn script_between(
             };
             renamed_warnings.extend(renames.iter().map(|r| {
                 format!(
-                    "Column {} of {} is detected as a rename of {}: check it, or the data of the \
-                     column is kept under the new name.",
+                    "Column {} of {} is detected as a rename of {}: check it. If it is a new column, \
+                     drop the old one and add the new one by hand.",
                     r.to, w.name, r.from
                 )
             }));
