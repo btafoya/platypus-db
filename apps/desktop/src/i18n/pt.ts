@@ -3470,6 +3470,19 @@ const pt: Record<string, string> = {
   "Preview": "Pré-visualização",
   "Sync the data of {schema}": "Sincronizar os dados de {schema}",
   "Sync data with…": "Sincronizar dados com…",
+  "Saved comparison": "Comparação guardada",
+  "{name} (connection deleted)": "{name} (conexão eliminada)",
+  "Delete profile": "Eliminar perfil",
+  "Profile {name} saved": "Perfil {name} guardado",
+  "Save profile…": "Guardar perfil…",
+  "A profile has this name already.": "Já existe um perfil com este nome.",
+  "The schema {schema} is not in the target any more.": "O esquema {schema} já não está no destino.",
+  "The table {table} is not in the target any more.": "A tabela {table} já não está no destino.",
+  "Compare two schemas": "Comparar dois esquemas",
+  "Comparison profile": "Perfil de comparação",
+  "No comparisons saved yet": "Ainda não há comparações guardadas",
+  "Compares the two schemas of the saved comparison, without the differences left unticked in it. A run with differences is recorded as failed, with what differs, so that the list shows it.": "Compara os dois esquemas da comparação guardada, sem as diferenças desmarcadas nela. Uma execução com diferenças é registada como falhada, com o que difere, para que a lista a mostre.",
+  "Only a comparison of schemas can be scheduled.": "Só se pode agendar uma comparação de esquemas.",
 };
 
 export default pt;

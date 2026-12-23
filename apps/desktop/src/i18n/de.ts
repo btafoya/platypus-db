@@ -3470,6 +3470,19 @@ const de: Record<string, string> = {
   "Preview": "Vorschau",
   "Sync the data of {schema}": "Daten von {schema} abgleichen",
   "Sync data with…": "Daten abgleichen mit…",
+  "Saved comparison": "Gespeicherter Vergleich",
+  "{name} (connection deleted)": "{name} (Verbindung gelöscht)",
+  "Delete profile": "Profil löschen",
+  "Profile {name} saved": "Profil {name} gespeichert",
+  "Save profile…": "Profil speichern…",
+  "A profile has this name already.": "Ein Profil mit diesem Namen gibt es schon.",
+  "The schema {schema} is not in the target any more.": "Das Schema {schema} ist im Ziel nicht mehr vorhanden.",
+  "The table {table} is not in the target any more.": "Die Tabelle {table} ist im Ziel nicht mehr vorhanden.",
+  "Compare two schemas": "Zwei Schemas vergleichen",
+  "Comparison profile": "Vergleichsprofil",
+  "No comparisons saved yet": "Noch keine Vergleiche gespeichert",
+  "Compares the two schemas of the saved comparison, without the differences left unticked in it. A run with differences is recorded as failed, with what differs, so that the list shows it.": "Vergleicht die beiden Schemas des gespeicherten Vergleichs, ohne die darin abgewählten Unterschiede. Ein Lauf mit Unterschieden wird als fehlgeschlagen vermerkt, mit dem, was abweicht, damit die Liste es zeigt.",
+  "Only a comparison of schemas can be scheduled.": "Nur ein Schemavergleich kann geplant werden.",
 };
 
 export default de;

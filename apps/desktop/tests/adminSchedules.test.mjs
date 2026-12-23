@@ -1,7 +1,7 @@
 // Unit tests of the scheduled tasks dialog's defaults, choices and order (src/admin/schedules.ts).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cleaned, newProfileSchedule, newSchedule, newSnapshotSchedule, repeatOf, sortSchedules, taskKinds, taskOf, taskOnConnection, writesFiles } from "../src/admin/schedules.ts";
+import { cleaned, newCompareSchedule, newProfileSchedule, newSchedule, newSnapshotSchedule, repeatOf, sortSchedules, taskKinds, taskOf, taskOnConnection, writesFiles } from "../src/admin/schedules.ts";
 
 test("backups with the database's tools, or as a SQL dump", () => {
   assert.deepEqual(taskKinds("postgres"), ["script", "export", "backup", "snapshot", "profile"]);
@@ -88,4 +88,18 @@ test("a profile runs on any database, and a new task takes its name and first co
 test("a profile task stays when its connection changes to a driver that runs it", () => {
   const task = { kind: "profile", profile_id: "p1" };
   assert.equal(taskOnConnection(task, "postgres", "mongo"), task);
+});
+
+test("a comparison task follows the source of its profile and writes no file", () => {
+  const profile = { id: "c1", name: "Nightly drift", kind: "schema", source: { connection_id: "src", database: "db", schema: "public" }, target: { connection_id: "dst", database: null, schema: "staging" }, excluded: [] };
+  const s = newCompareSchedule(profile, "t1");
+  assert.deepEqual(s.task, { kind: "compare", compare_id: "c1" });
+  assert.equal(s.connection_id, "src");
+  assert.equal(s.database, "db");
+  assert.equal(s.name, "Nightly drift");
+  assert.ok(!writesFiles(s.task));
+  assert.equal(cleaned({ ...s, folder: "/tmp" }).folder, null);
+  assert.deepEqual(taskOf("compare", "postgres"), { kind: "compare", compare_id: "" });
+  // Moved to another kind of connection it stays: it opens the connections of its profile.
+  assert.deepEqual(taskOnConnection(s.task, "postgres", "mysql"), s.task);
 });

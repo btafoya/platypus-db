@@ -557,7 +557,8 @@ export type ScheduleTask =
   | { kind: "export"; sql: string; format: ScheduleExportFormat }
   | { kind: "backup"; format: BackupFormat; schema?: string | null }
   | { kind: "profile"; profile_id: string }
-  | { kind: "snapshot"; schema: string };
+  | { kind: "snapshot"; schema: string }
+  | { kind: "compare"; compare_id: string };
 
 /** How often a task runs; days of the week are 1 (Monday) to 7. */
 export type ScheduleRepeat = { every: "hour" } | { every: "day" } | { every: "week"; days: number[] } | { every: "month"; day: number };
@@ -2109,6 +2110,41 @@ export interface TransferProfile {
   task: ProfileTask;
 }
 
+/** What a saved comparison compares; see `compare_profiles::CompareKind`. */
+export type CompareKind = "schema" | "table_data" | "schema_data";
+
+/** One side of a saved comparison; the table is set for a comparison of two tables. */
+export interface CompareSide {
+  connection_id: string;
+  database: string | null;
+  schema: string;
+  table?: string | null;
+}
+
+/** The choices of a data comparison, as the dialog keeps them (`TableChoices`). */
+export interface CompareDataChoices {
+  filter: string;
+  target_filter: string;
+  delete_missing: boolean;
+  key: string[];
+  mapping: Record<string, string>;
+  exclude: string[];
+}
+
+/** A saved comparison that runs again with one click or from a scheduled task. No secrets. */
+export interface CompareProfile {
+  id: string;
+  name: string;
+  kind: CompareKind;
+  source: CompareSide;
+  target: CompareSide;
+  /** What a schema comparison does with its script. */
+  output?: "editor" | "flyway" | "liquibase" | null;
+  /** The ids of the differences (schemas) or the tables (schema data sync) left unticked. */
+  excluded: string[];
+  data?: CompareDataChoices | null;
+}
+
 /** A set of connections worked on together; a connection can be in several. */
 export interface Project {
   id: string;
@@ -3013,6 +3049,11 @@ export const api = {
   listTransferProfiles: () => invoke<TransferProfile[]>("list_transfer_profiles"),
   /** Saves a profile, new or changed (by id); returns it without the secret key of its bucket. */
   saveTransferProfile: (profile: TransferProfile) => invoke<TransferProfile>("save_transfer_profile", { profile }),
+  listCompareProfiles: () => invoke<CompareProfile[]>("list_compare_profiles"),
+  /** Saves a comparison profile, new or changed (by id). */
+  saveCompareProfile: (profile: CompareProfile) => invoke<CompareProfile>("save_compare_profile", { profile }),
+  /** Refused while a scheduled task runs the comparison; returns the profiles left. */
+  deleteCompareProfile: (id: string) => invoke<CompareProfile[]>("delete_compare_profile", { id }),
   /** Refused while a scheduled task runs the profile; returns the profiles left. */
   deleteTransferProfile: (id: string) => invoke<TransferProfile[]>("delete_transfer_profile", { id }),
   /** Runs a profile as its dialog would; cancelled with `cancelExport`. */

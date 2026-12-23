@@ -11,6 +11,7 @@ import {
   type ScheduleRepeat,
   type ScheduleTask,
   type ScheduleView,
+  type CompareProfile,
   type TransferProfile,
   keepsDataIn,
   toCommandError,
@@ -19,8 +20,9 @@ import { locale, msg, t } from "../i18n";
 import { answerFor } from "../testAnswers";
 import { ask } from "../ui/ask";
 import { workbench } from "../workbench";
+import { schedulable } from "../schema/compareProfilesModel";
 import { createsTables, exportsFiles, profileConnections, profilesOf } from "../transfer/profiles";
-import { cleaned, newProfileSchedule, newSchedule, newSnapshotSchedule, repeatOf, sortSchedules, taskKinds, taskOf, taskOnConnection, writesFiles } from "./schedules";
+import { cleaned, newCompareSchedule, newProfileSchedule, newSchedule, newSnapshotSchedule, repeatOf, sortSchedules, taskKinds, taskOf, taskOnConnection, writesFiles } from "./schedules";
 import { EmptyState, LoadingState } from "../ui/State";
 
 const KINDS: Record<ScheduleTask["kind"], string> = {
@@ -29,6 +31,7 @@ const KINDS: Record<ScheduleTask["kind"], string> = {
   backup: msg("Back up the database"),
   profile: msg("Run a transfer profile"),
   snapshot: msg("Schema snapshot"),
+  compare: msg("Compare two schemas"),
 };
 
 const EVERY: [ScheduleRepeat["every"], string][] = [
@@ -79,20 +82,23 @@ function RunBadge({ ok, title, children }: { ok: boolean; title?: string; childr
 const when = (iso: string) => new Date(iso).toLocaleString(locale(), { dateStyle: "medium", timeStyle: "short" });
 
 /** The tasks of every connection; with `connectionId`, a new task starts on it, with
- *  `profileId` a new task that runs that transfer profile, and with `snapshot` (and
+ *  `profileId` a new task that runs that transfer profile, with `compareId` one that compares the
+ *  schemas of that saved comparison, and with `snapshot` (and
  *  `connectionId`) a new task that takes snapshots of that schema. */
 export function SchedulesDialog({
   connectionId,
   profileId,
+  compareId,
   snapshot,
   onClose,
 }: {
   connectionId?: string;
   profileId?: string;
+  compareId?: string;
   snapshot?: { database: string | null; schema: string };
   onClose: () => void;
 }) {
-  const direct = !!connectionId || !!profileId;
+  const direct = !!connectionId || !!profileId || !!compareId;
   const [schedules, setSchedules] = useState<ScheduleView[] | null>(null);
   const [editing, setEditing] = useState<Schedule | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -115,6 +121,13 @@ export function SchedulesDialog({
         const profile = all.find((p) => p.id === profileId);
         if (profile && createsTables(profile.task)) setError(t("{name} creates its tables: it can run only once; save a profile that fills the existing table to schedule it", { name: profile.name }));
         else if (profile) setEditing(newProfileSchedule(profile, profileConnections(profile.task)[0] ?? "", crypto.randomUUID()));
+      }, (e) => setError(toCommandError(e).message));
+    }
+    if (compareId) {
+      api.listCompareProfiles().then((all) => {
+        const profile = all.find((p) => p.id === compareId);
+        if (profile && schedulable(profile)) setEditing(newCompareSchedule(profile, crypto.randomUUID()));
+        else if (profile) setError(t("Only a comparison of schemas can be scheduled."));
       }, (e) => setError(toCommandError(e).message));
     }
     return () => void off.then((unlisten) => unlisten());
@@ -341,13 +354,16 @@ function ScheduleForm({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [profiles, setProfiles] = useState<TransferProfile[]>([]);
+  const [compares, setCompares] = useState<CompareProfile[]>([]);
   const connections = workbench().connections();
   const connection = connections.find((c) => c.id === s.connection_id);
   // A connection that keeps its data in runs scripts only.
   const own: ScheduleTask["kind"][] = !connection || keepsDataIn(connection) ? ["script"] : taskKinds(connection.driver);
   // A profile opens the connections it names, whatever this one is.
-  const kinds = own.includes("profile") ? own : [...own, "profile" as const];
+  // So does a comparison profile.
+  const kinds = [...(own.includes("profile") ? own : [...own, "profile" as const]), "compare" as const];
   const task = s.task;
+  const compare = task.kind === "compare" ? compares.find((p) => p.id === task.compare_id) : undefined;
   const profile = task.kind === "profile" ? profiles.find((p) => p.id === task.profile_id) : undefined;
   const set = (patch: Partial<Schedule>) => setS((old) => ({ ...old, ...patch }));
   const setTask = (task: ScheduleTask) => set({ task });
@@ -356,6 +372,7 @@ function ScheduleForm({
   useEffect(() => {
     api.timeZones().then(setZones, () => setZones([]));
     api.listTransferProfiles().then((all) => setProfiles(profilesOf(all).filter((p) => !createsTables(p.task))), () => setProfiles([]));
+    api.listCompareProfiles().then((all) => setCompares(all.filter(schedulable)), () => setCompares([]));
   }, []);
 
   // A profile task picked before the profiles arrived names none: it takes the first one, as
@@ -364,6 +381,12 @@ function ScheduleForm({
     const first = profiles[0];
     if (task.kind === "profile" && !task.profile_id && first) pickProfile(first);
   }, [profiles, task]);
+
+  // The same for a comparison picked before its profiles arrived.
+  useEffect(() => {
+    const first = compares[0];
+    if (task.kind === "compare" && !task.compare_id && first) pickCompare(first);
+  }, [compares, task]);
 
   async function choose(what: "script" | "folder") {
     const path = await answerFor(what === "script" ? "file" : "folder", () =>
@@ -384,6 +407,17 @@ function ScheduleForm({
       connection_id: profileConnections(picked.task)[0] ?? s.connection_id,
       database: null,
       folder: exportsFiles(picked.task) ? s.folder : null,
+      name: s.name || picked.name,
+    });
+  }
+
+  /** Runs the comparison `picked`; the task follows its source and writes no file. */
+  function pickCompare(picked: CompareProfile) {
+    set({
+      task: { kind: "compare", compare_id: picked.id },
+      connection_id: picked.source.connection_id,
+      database: picked.source.database,
+      folder: null,
       name: s.name || picked.name,
     });
   }
@@ -419,8 +453,8 @@ function ScheduleForm({
           <select
             value={s.connection_id}
             data-field="connection"
-            disabled={s.task.kind === "profile"}
-            title={s.task.kind === "profile" ? t("The connection of the profile") : undefined}
+            disabled={s.task.kind === "profile" || s.task.kind === "compare"}
+            title={s.task.kind === "profile" || s.task.kind === "compare" ? t("The connection of the profile") : undefined}
             onChange={(e) => {
               const next = connections.find((c) => c.id === e.target.value);
               set({
@@ -445,7 +479,9 @@ function ScheduleForm({
           onChange={(e) => {
             const kind = e.target.value as ScheduleTask["kind"];
             const first = kind === "profile" ? profiles[0] : undefined;
+            const comparison = kind === "compare" ? compares[0] : undefined;
             if (first) pickProfile(first);
+            else if (comparison) pickCompare(comparison);
             else setTask(taskOf(kind, connection?.driver ?? "sqlite"));
           }}
         >
@@ -522,6 +558,31 @@ function ScheduleForm({
             ))}
           </select>
         </label>
+      )}
+      {s.task.kind === "compare" && (
+        <>
+          <label className="field">
+            <span>{t("Comparison profile")}</span>
+            <select
+              value={s.task.compare_id}
+              data-field="compare-profile"
+              onChange={(e) => {
+                const picked = compares.find((p) => p.id === e.target.value);
+                if (picked) pickCompare(picked);
+              }}
+            >
+              {compare === undefined && <option value="">{compares.length === 0 ? t("No comparisons saved yet") : ""}</option>}
+              {compares.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="muted small">
+            {t("Compares the two schemas of the saved comparison, without the differences left unticked in it. A run with differences is recorded as failed, with what differs, so that the list shows it.")}
+          </p>
+        </>
       )}
       {s.task.kind === "snapshot" && (
         <>
@@ -705,7 +766,7 @@ function ScheduleForm({
         <button type="button" onClick={onCancel}>
           {t("Cancel")}
         </button>
-        <button type="submit" className="primary" disabled={saving || (task.kind === "profile" && !task.profile_id)}>
+        <button type="submit" className="primary" disabled={saving || (task.kind === "profile" && !task.profile_id) || (task.kind === "compare" && !task.compare_id)}>
           {t("Save")}
         </button>
       </div>

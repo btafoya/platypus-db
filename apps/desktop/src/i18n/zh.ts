@@ -3470,6 +3470,19 @@ const zh: Record<string, string> = {
   "Preview": "预览",
   "Sync the data of {schema}": "同步 {schema} 的数据",
   "Sync data with…": "同步数据到…",
+  "Saved comparison": "已保存的比较",
+  "{name} (connection deleted)": "{name}（连接已删除）",
+  "Delete profile": "删除配置",
+  "Profile {name} saved": "配置 {name} 已保存",
+  "Save profile…": "保存配置…",
+  "A profile has this name already.": "已有同名配置。",
+  "The schema {schema} is not in the target any more.": "目标中已没有架构 {schema}。",
+  "The table {table} is not in the target any more.": "目标中已没有表 {table}。",
+  "Compare two schemas": "比较两个架构",
+  "Comparison profile": "比较配置",
+  "No comparisons saved yet": "尚未保存任何比较",
+  "Compares the two schemas of the saved comparison, without the differences left unticked in it. A run with differences is recorded as failed, with what differs, so that the list shows it.": "比较已保存比较中的两个架构，不含其中取消勾选的差异。有差异的运行会记为失败并注明差异，以便列表显示。",
+  "Only a comparison of schemas can be scheduled.": "只能计划架构比较。",
 };
 
 export default zh;

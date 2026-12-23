@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
-import { api, type DataDiff, type RowChange, type SavedConnection, type SchemaMeta, toCommandError } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { api, type CompareProfile, type DataDiff, type RowChange, type SavedConnection, type SchemaMeta, toCommandError } from "../api";
 import { workbench } from "../workbench";
 import { t } from "../i18n";
 import { commentHeader, compareTargets } from "./script";
 import { ApplySyncDialog } from "./ApplySyncDialog";
 import { DataCompareOptions } from "./DataCompareOptions";
+import { CompareProfilePicker, SaveCompareProfile, useCompareProfiles } from "./CompareProfileBar";
+import { choicesOf, dataOf, profilesFor, resolve, sideOf } from "./compareProfilesModel";
 import { choicesProblem, compareOptions, emptyChoices, suggestMapping, type TableChoices } from "./dataSyncModel";
 
 interface Props {
@@ -80,6 +82,11 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diff, setDiff] = useState<DataDiff | null>(null);
+  const profiles = useCompareProfiles();
+  const [active, setActive] = useState<CompareProfile | null>(null);
+  /** What a picked profile wants from the target while its schemas, tables and columns load. */
+  const wanted = useRef<{ profile: CompareProfile; run: boolean } | null>(null);
+  const [autoRun, setAutoRun] = useState(0);
   const sameConnection = target.id === connection.id;
   const targetDatabase = sameConnection ? database : null;
 
@@ -100,7 +107,9 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
         const all = await api.listSchemas(sid);
         if (!current) return;
         setSchemas(all);
-        setTargetSchema((all.find((s) => s.name === schema) ?? all.find((s) => s.current) ?? all[0])?.name ?? "");
+        const want = wanted.current?.profile.target.schema;
+        if (want !== undefined && !all.some((s) => s.name === want)) return lost(t("The schema {schema} is not in the target any more.", { schema: want }));
+        setTargetSchema(want ?? (all.find((s) => s.name === schema) ?? all.find((s) => s.current) ?? all[0])?.name ?? "");
       })
       .catch((e) => current && setError(toCommandError(e).message));
     return () => {
@@ -126,7 +135,9 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
           .filter((n) => !(sameConnection && targetSchema === schema && n === table));
         if (!current) return;
         setTables(all);
-        setTargetTable(all.includes(table) ? table : "");
+        const want = wanted.current?.profile.target.table;
+        if (want && !all.includes(want)) return lost(t("The table {table} is not in the target any more.", { table: want }));
+        setTargetTable(want ?? (all.includes(table) ? table : ""));
       })
       .catch((e) => current && setError(toCommandError(e).message));
     return () => {
@@ -150,6 +161,13 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
       setSourceColumns(from);
       setTargetColumns(names);
       // A new pair starts from the columns that read the same; what was typed stays.
+      const want = wanted.current;
+      wanted.current = null;
+      if (want?.profile.data) {
+        setChoices(choicesOf(want.profile.data));
+        if (want.run) setAutoRun((n) => n + 1);
+        return;
+      }
       setChoices((c) => ({ ...c, key: [], exclude: [], mapping: suggestMapping(from, names) }));
     })().catch((e) => current && setError(toCommandError(e).message));
     return () => {
@@ -158,6 +176,37 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
   }, [target.id, targetSchema, targetTable]);
 
   const problem = choicesProblem(choices, sourceColumns, targetColumns);
+
+  /** A picked profile found something of its target gone: it stops, and says so. */
+  function lost(message: string) {
+    wanted.current = null;
+    setError(message);
+  }
+
+  /** Fills the pickers and the choices from a saved comparison, and runs it when asked. */
+  function pick(profile: CompareProfile | null, run: boolean) {
+    setActive(profile);
+    if (!profile) return;
+    const sides = resolve(profile, workbench().connections());
+    if ("missing" in sides) return;
+    setDiff(null);
+    setError(null);
+    const to = profile.target;
+    if (sides.target.id === target.id && to.schema === targetSchema && to.table === targetTable && profile.data) {
+      // Nothing to load: the pair is on screen already.
+      setChoices(choicesOf(profile.data));
+      if (run) setAutoRun((n) => n + 1);
+      return;
+    }
+    wanted.current = { profile, run };
+    if (sides.target.id !== target.id) setTarget(sides.target);
+    else if (to.schema !== targetSchema) setTargetSchema(to.schema);
+    else setTargetTable(to.table ?? "");
+  }
+
+  useEffect(() => {
+    if (autoRun > 0 && problem === null) void compare();
+  }, [autoRun]);
   const renames = compareOptions(choices, sourceColumns).column_map != null;
 
   async function compare() {
@@ -196,10 +245,23 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
         <p className="muted small">
           {t("Rows are matched by the key of {table}. The script makes the target table like it: rows inserted, updated and, if asked, deleted. It opens in the SQL editor of the target, to review before running.", { table })}
         </p>
+        <CompareProfilePicker
+          profiles={profilesFor(profiles.all, "table_data", sideOf(connection.id, database, schema, table))}
+          connections={workbench().connections()}
+          disabled={busy}
+          active={active}
+          onPick={pick}
+          onError={setError}
+          onDelete={profiles.remove}
+        />
         <div className="row">
           <label className="field grow">
             <span>{t("Connection")}</span>
-            <select value={target.id} disabled={busy} onChange={(e) => setTarget(targets.find((c) => c.id === e.target.value) ?? connection)}>
+            <select value={target.id} disabled={busy} onChange={(e) => {
+                setActive(null);
+                setTarget(targets.find((c) => c.id === e.target.value) ?? connection);
+              }}
+            >
               {targets.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -209,7 +271,14 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
           </label>
           <label className="field">
             <span>{t("Schema")}</span>
-            <select value={targetSchema} disabled={busy} onChange={(e) => setTargetSchema(e.target.value)}>
+            <select
+              value={targetSchema}
+              disabled={busy}
+              onChange={(e) => {
+                setActive(null);
+                setTargetSchema(e.target.value);
+              }}
+            >
               {schemas.map((s) => (
                 <option key={s.name}>{s.name}</option>
               ))}
@@ -221,6 +290,7 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
               value={targetTable}
               disabled={busy}
               onChange={(e) => {
+                setActive(null);
                 setTargetTable(e.target.value);
                 setDiff(null);
               }}
@@ -320,6 +390,23 @@ export function DataCompareDialog({ connection, database, schema, table, onClose
         )}
         {error && <div className="notice error small">{error}</div>}
         <div className="actions">
+          <SaveCompareProfile
+            active={active}
+            all={profiles.all}
+            disabled={busy || !targetTable || problem !== null}
+            save={profiles.save}
+            onSaved={setActive}
+            build={(name, id) => ({
+              id: active?.id ?? id,
+              name,
+              kind: "table_data",
+              source: sideOf(connection.id, database, schema, table),
+              target: sideOf(target.id, targetDatabase, targetSchema, targetTable),
+              output: null,
+              excluded: [],
+              data: dataOf(choices),
+            })}
+          />
           <span className="spacer" />
           <button type="button" disabled={busy} onClick={onClose}>
             {t("Close")}

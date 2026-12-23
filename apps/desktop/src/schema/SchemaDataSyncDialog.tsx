@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
-import { api, type SavedConnection, type SchemaMeta, type SchemaStatements, type TableSyncSummary, toCommandError } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { api, type CompareProfile, type SavedConnection, type SchemaMeta, type SchemaStatements, type TableSyncSummary, toCommandError } from "../api";
 import { workbench } from "../workbench";
 import { t, plural } from "../i18n";
 import { compareTargets } from "./script";
+import { CompareProfilePicker, SaveCompareProfile, useCompareProfiles } from "./CompareProfileBar";
+import { profilesFor, resolve, sideOf, unticked, withoutExcluded } from "./compareProfilesModel";
 import { ApplySyncDialog, type SyncOutcome } from "./ApplySyncDialog";
 import {
   changesOf,
@@ -58,6 +60,11 @@ export function SchemaDataSyncDialog({ connection, database, schema, onClose }: 
   const [plan, setPlan] = useState<SchemaStatements | null>(null);
   const [applying, setApplying] = useState(false);
   const [results, setResults] = useState<TableResult[] | null>(null);
+  const profiles = useCompareProfiles();
+  const [active, setActive] = useState<CompareProfile | null>(null);
+  /** The schema a picked profile wants on a target whose schemas are still to load, and whether to run. */
+  const wanted = useRef<{ schema: string; run: boolean } | null>(null);
+  const [autoRun, setAutoRun] = useState(0);
   const sameConnection = target.id === connection.id;
   const targetDatabase = sameConnection ? database : null;
 
@@ -76,6 +83,9 @@ export function SchemaDataSyncDialog({ connection, database, schema, onClose }: 
         const all = (await api.listSchemas(sid)).filter((s) => !(sameConnection && s.name === schema));
         if (!current) return;
         setSchemas(all);
+        const want = wanted.current;
+        wanted.current = null;
+        if (want) return takeProfileSchema(all, want);
         setTargetSchema((all.find((s) => s.current) ?? all[0])?.name ?? "");
       })
       .catch((e) => current && setError(toCommandError(e).message));
@@ -83,6 +93,36 @@ export function SchemaDataSyncDialog({ connection, database, schema, onClose }: 
       current = false;
     };
   }, [target.id]);
+
+  /** Takes the schema of a picked profile from `all`, and runs when asked; says so when the target lost it. */
+  function takeProfileSchema(all: SchemaMeta[], want: { schema: string; run: boolean }) {
+    if (!all.some((s) => s.name === want.schema)) {
+      setTargetSchema("");
+      return setError(t("The schema {schema} is not in the target any more.", { schema: want.schema }));
+    }
+    setTargetSchema(want.schema);
+    if (want.run) setAutoRun((n) => n + 1);
+  }
+
+  /** Fills the pickers from a saved sync, and runs it when asked. */
+  function pick(profile: CompareProfile | null, run: boolean) {
+    setActive(profile);
+    if (!profile) return;
+    const sides = resolve(profile, workbench().connections());
+    if ("missing" in sides) return;
+    setSummaries(null);
+    setPlan(null);
+    setResults(null);
+    setError(null);
+    setDeleteMissing(profile.data?.delete_missing ?? false);
+    if (sides.target.id === target.id) return takeProfileSchema(schemas, { schema: profile.target.schema, run });
+    wanted.current = { schema: profile.target.schema, run };
+    setTarget(sides.target);
+  }
+
+  useEffect(() => {
+    if (autoRun > 0) void compare();
+  }, [autoRun]);
 
   /** Runs `work` with both sessions, showing its error. */
   async function withSessions<T>(work: (source: number, to: number) => Promise<T>): Promise<T | undefined> {
@@ -110,7 +150,8 @@ export function SchemaDataSyncDialog({ connection, database, schema, onClose }: 
     const found = await withSessions((source, to) => api.compareSchemaData(source, schema, to, targetSchema, options));
     if (found === undefined) return;
     setSummaries(found);
-    setTicked(defaultTicked(found, deleteMissing));
+    // A saved sync keeps the tables its user unticked unticked.
+    setTicked(withoutExcluded(defaultTicked(found, deleteMissing), active?.excluded ?? []));
   }
 
   /** The statements of the ticked tables, or `undefined` when there are none to run. */
@@ -149,10 +190,23 @@ export function SchemaDataSyncDialog({ connection, database, schema, onClose }: 
         <p className="muted small">
           {t("Tables are matched by name and rows by their key. The tables ticked are made like the source's, in the order of their foreign keys, in one transaction.")}
         </p>
+        <CompareProfilePicker
+          profiles={profilesFor(profiles.all, "schema_data", sideOf(connection.id, database, schema))}
+          connections={workbench().connections()}
+          disabled={busy}
+          active={active}
+          onPick={pick}
+          onError={setError}
+          onDelete={profiles.remove}
+        />
         <div className="row">
           <label className="field grow">
             <span>{t("Connection")}</span>
-            <select value={target.id} disabled={busy} onChange={(e) => setTarget(targets.find((c) => c.id === e.target.value) ?? connection)}>
+            <select value={target.id} disabled={busy} onChange={(e) => {
+                setActive(null);
+                setTarget(targets.find((c) => c.id === e.target.value) ?? connection);
+              }}
+            >
               {targets.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -166,6 +220,7 @@ export function SchemaDataSyncDialog({ connection, database, schema, onClose }: 
               value={targetSchema}
               disabled={busy}
               onChange={(e) => {
+                setActive(null);
                 setTargetSchema(e.target.value);
                 setSummaries(null);
                 setPlan(null);
@@ -275,6 +330,24 @@ export function SchemaDataSyncDialog({ connection, database, schema, onClose }: 
         )}
         {error && <div className="notice error small">{error}</div>}
         <div className="actions">
+          <SaveCompareProfile
+            active={active}
+            all={profiles.all}
+            disabled={busy || targetSchema === ""}
+            save={profiles.save}
+            onSaved={setActive}
+            build={(name, id) => ({
+              id: active?.id ?? id,
+              name,
+              kind: "schema_data",
+              source: sideOf(connection.id, database, schema),
+              target: sideOf(target.id, targetDatabase, targetSchema),
+              output: null,
+              // What differs and would be ticked, left unticked: the tables the user took out.
+              excluded: unticked([...defaultTicked(list, deleteMissing)], ticked),
+              data: { filter: "", target_filter: "", delete_missing: deleteMissing, key: [], mapping: {}, exclude: [] },
+            })}
+          />
           <span className="spacer" />
           <button type="button" disabled={busy} onClick={onClose}>
             {t("Close")}

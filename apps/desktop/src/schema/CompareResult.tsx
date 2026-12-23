@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type ObjectChange, type SavedConnection, type SchemaChanges, type TableScript, toCommandError } from "../api";
+import { createElement, useEffect, useMemo, useRef, useState } from "react";
+import { api, type CompareProfile, type ObjectChange, type SavedConnection, type SchemaChanges, type TableScript, toCommandError } from "../api";
 import { needsProductionConfirm } from "../guards/guards";
 import { t } from "../i18n";
 import { requestNavigatorRefresh } from "../navigatorEvents";
@@ -20,7 +20,10 @@ import {
   tickState,
 } from "./compareModel";
 import { type Output, writeChangelog } from "./compareExport";
+import { SchedulesDialog } from "../admin/SchedulesDialog";
 import { commentHeader } from "./script";
+import { SaveCompareProfile, type useCompareProfiles } from "./CompareProfileBar";
+import { sideOf, unticked, withoutExcluded } from "./compareProfilesModel";
 import { scriptSummary } from "./scriptSummary";
 import { translateWarning } from "./warnings";
 
@@ -38,6 +41,10 @@ export interface CompareSides {
 interface Props {
   sides: CompareSides;
   result: SchemaChanges;
+  /** The saved comparisons, and the one this result came from (its exclusions start unticked). */
+  profiles: ReturnType<typeof useCompareProfiles>;
+  active: CompareProfile | null;
+  onActive: (profile: CompareProfile) => void;
   output: Output;
   onOutput: (output: Output) => void;
   onBack: () => void;
@@ -151,9 +158,9 @@ function ChangeList(props: {
 
 /** The result of a comparison: the differences to tick, their definitions side by side, the
  *  script of the ticked ones, and what to do with it: open it, save it or apply it. */
-export function CompareResult({ sides, result, output, onOutput, onBack, onClose, onAgain }: Props) {
+export function CompareResult({ sides, result, profiles, active: profile, onActive, output, onOutput, onBack, onClose, onAgain }: Props) {
   const { connection, schema, target, targetSchema, sessions } = sides;
-  const [selected, setSelected] = useState(() => defaultSelection(result.changes));
+  const [selected, setSelected] = useState(() => withoutExcluded(defaultSelection(result.changes), profile?.excluded ?? []));
   const [filter, setFilter] = useState("");
   const [activeId, setActiveId] = useState<string | null>(result.changes[0]?.id ?? null);
   const [preview, setPreview] = useState<Preview>({ state: "empty" });
@@ -316,6 +323,33 @@ export function CompareResult({ sides, result, output, onOutput, onBack, onClose
         <button type="button" disabled={running} onClick={onBack}>
           {t("Back")}
         </button>
+        <SaveCompareProfile
+          active={profile}
+          all={profiles.all}
+          disabled={running}
+          save={profiles.save}
+          onSaved={onActive}
+          build={(name, id) => ({
+            id: profile?.id ?? id,
+            name,
+            kind: "schema",
+            source: sideOf(connection.id, sides.database, schema),
+            target: sideOf(target.id, sides.targetDatabase, targetSchema),
+            output,
+            excluded: unticked(result.changes.map((c) => c.id), selected),
+            data: null,
+          })}
+        />
+        {profile && (
+          <button
+            type="button"
+            data-field="schedule-profile"
+            disabled={running}
+            onClick={() => workbench().openDialog((close) => createElement(SchedulesDialog, { compareId: profile.id, onClose: close }))}
+          >
+            {t("Schedule…")}
+          </button>
+        )}
         <span className="spacer" />
         {readOnlyReason && <span className="muted small compare-readonly">{readOnlyReason}</span>}
         <select aria-label={t("Output")} value={output} disabled={running} onChange={(e) => onOutput(e.target.value as Output)}>
