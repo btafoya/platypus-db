@@ -617,20 +617,7 @@ pub fn diff(
     }
     let repoints = repoints_to_added(&updates, &added, &layout.self_refs);
     let update_sql = update_statements(dialect, table, &columns, layout.key, &updates)?;
-    if cycle {
-        out.warnings.push(
-            "Rows of the table refer to each other in a cycle: they are written in key order, \
-             so the foreign key can fail unless the constraint is deferred."
-                .to_owned(),
-        );
-    }
-    if identity_changed {
-        out.warnings.push(
-            "Rows whose only difference is in an identity column are not updated: the \
-             database does not change those."
-                .to_owned(),
-        );
-    }
+    out.warnings.extend(write_warnings(cycle, identity_changed));
     let insert_sql = insert_statements(dialect, table, &columns, layout, &added)?;
     if repoints {
         out.statements.extend(insert_sql);
@@ -643,6 +630,25 @@ pub fn diff(
     // repoints it.
     out.statements.extend(delete_sql);
     Ok(out)
+}
+
+fn write_warnings(cycle: bool, identity_changed: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if cycle {
+        warnings.push(
+            "Rows of the table refer to each other in a cycle: they are written in key order, \
+             so the foreign key can fail unless the constraint is deferred."
+                .to_owned(),
+        );
+    }
+    if identity_changed {
+        warnings.push(
+            "Rows whose only difference is in an identity column are not updated: the \
+             database does not change those."
+                .to_owned(),
+        );
+    }
+    warnings
 }
 
 fn update_statements(
