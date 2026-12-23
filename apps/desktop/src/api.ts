@@ -1691,6 +1691,31 @@ export interface TableScript {
   warnings: string[];
 }
 
+/** How an object differs between the two schemas of a comparison. */
+export type ChangeKind = "new" | "changed" | "gone";
+
+/** One difference found by comparing two schemas: an object created, changed or only in the target. */
+export interface ObjectChange {
+  /** Stable between calls: `<kind>:<parent>.<name>` or `<kind>:<name>`. */
+  id: string;
+  kind: "table" | "view" | "materialized_view" | "sequence" | "function" | "procedure" | "trigger";
+  name: string;
+  /** The table of a trigger. */
+  parent: string | null;
+  change: ChangeKind;
+  /** The definition on the source side, and on the target side. */
+  source: string | null;
+  target: string | null;
+  statements: string[];
+  warnings: string[];
+}
+
+/** The differences between two schemas, and what the comparison could not tell. */
+export interface SchemaChanges {
+  changes: ObjectChange[];
+  warnings: string[];
+}
+
 /** A table of a schema with its details (ER diagram, linter). */
 export interface SchemaTable {
   name: string;
@@ -3085,6 +3110,12 @@ export const api = {
   /** The script that makes the target schema like the source one. */
   compareSchemas: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string) =>
     invoke<{ script: TableScript; sql: string }>("compare_schemas", { sourceSession, sourceSchema, targetSession, targetSchema }),
+  /** The objects that differ between two schemas, each with its definition on both sides. */
+  compareSchemaChanges: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string) =>
+    invoke<SchemaChanges>("compare_schema_changes", { sourceSession, sourceSchema, targetSession, targetSchema }),
+  /** The script that makes the target like the source for the objects in `selected` (ids of `compareSchemaChanges`) only. */
+  schemaScript: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string, selected: string[]) =>
+    invoke<{ script: TableScript; sql: string }>("schema_script", { sourceSession, sourceSchema, targetSession, targetSchema, selected }),
   /** The script for the edits made on an ER diagram: the tables created or changed, and those dropped. */
   erdScript: (sessionId: number, schema: string, designs: TableDesign[], dropped: string[]) =>
     invoke<{ script: TableScript; sql: string }>("erd_script", { sessionId, schema, designs, dropped }),

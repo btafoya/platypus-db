@@ -335,9 +335,15 @@ export async function compareUi(page, chain, last, targetConnection, targetSchem
   await page.waitFor(`${schemaSelect}.value === ${JSON.stringify(targetSchema)}`);
   await page.eval(`${buttonIn(compareDialog, "Compare")}.click()`);
   await page.waitFor(
-    `${compareDialog} === null || ${compareDialog}.querySelector('.notice') !== null`,
+    `${compareDialog} === null || ${compareDialog}.querySelector('.compare-body, .notice') !== null`,
     timeout,
   );
+  // The differences are listed first: the script of the ticked ones goes to the editor.
+  if (await page.eval(`${compareDialog}?.querySelector('.compare-body') != null`)) {
+    await page.waitFor(`${buttonIn(compareDialog, "Open in editor")}?.disabled === false`, timeout);
+    await page.eval(`${buttonIn(compareDialog, "Open in editor")}.click()`);
+    await page.waitFor(`${compareDialog} === null || ${compareDialog}.querySelector('.notice.error') !== null`, timeout);
+  }
   if (await page.eval(`${compareDialog} !== null`)) {
     const notice = await page.eval(`${compareDialog}.querySelector('.notice').textContent`);
     const error = await page.eval(`${compareDialog}.querySelector('.notice.error') !== null`);
