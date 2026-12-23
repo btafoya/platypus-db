@@ -2,32 +2,16 @@
 //! that make the target like the source, and running them in one transaction (see
 //! `platypus_transfer::sync`).
 
-use platypus_sql::Dialect;
 use platypus_transfer::compare::CompareOptions;
 use platypus_transfer::sync::{self, Ends, SchemaStatements, TableSyncSummary, apply_statements};
 use serde::Serialize;
 use tauri::State;
 
+use super::schema::shared_dialect;
 use super::{AppState, one_off};
 use crate::error::{CommandError, CommandResult};
 
-/// The dialect two sessions share: schemas are synchronized only between the same kind.
-fn shared_dialect(
-    state: &AppState,
-    source_session: u64,
-    target_session: u64,
-) -> CommandResult<Dialect> {
-    let source = Dialect::from(state.session(source_session)?.config.driver);
-    let target = Dialect::from(state.session(target_session)?.config.driver);
-    if source == target {
-        Ok(target)
-    } else {
-        Err(CommandError::new(
-            "different_databases",
-            "Data can be synchronized only between databases of the same kind.",
-        ))
-    }
-}
+const SAME_KIND: &str = "Data can be synchronized only between databases of the same kind.";
 
 /// What differs in each table of `source_schema` on the source session against the table of
 /// the same name in `target_schema` on the target session, in foreign key order.
@@ -40,7 +24,7 @@ pub async fn compare_schema_data(
     target_schema: String,
     options: CompareOptions,
 ) -> CommandResult<Vec<TableSyncSummary>> {
-    let dialect = shared_dialect(&state, source_session, target_session)?;
+    let dialect = shared_dialect(&state, source_session, target_session, SAME_KIND)?;
     let source = state.live(source_session).await?;
     let target = state.live(target_session).await?;
     let ends = Ends {
@@ -65,7 +49,7 @@ pub async fn schema_data_statements(
     tables: Vec<String>,
     options: CompareOptions,
 ) -> CommandResult<SchemaStatements> {
-    let dialect = shared_dialect(&state, source_session, target_session)?;
+    let dialect = shared_dialect(&state, source_session, target_session, SAME_KIND)?;
     let source = state.live(source_session).await?;
     let target = state.live(target_session).await?;
     let ends = Ends {

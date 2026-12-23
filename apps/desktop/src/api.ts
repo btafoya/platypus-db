@@ -3143,9 +3143,6 @@ export const api = {
   /** The migrations of the project in `folder` against the history tables of `schema`. */
   migrationStatus: (sessionId: number, schema: string, folder: string) =>
     invoke<MigrationToolStatus[]>("migration_status", { sessionId, schema, folder }),
-  /** The script that makes the target schema like the source one. */
-  compareSchemas: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string) =>
-    invoke<{ script: TableScript; sql: string }>("compare_schemas", { sourceSession, sourceSchema, targetSession, targetSchema }),
   /** The objects that differ between two schemas, each with its definition on both sides. */
   compareSchemaChanges: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string) =>
     invoke<SchemaChanges>("compare_schema_changes", { sourceSession, sourceSchema, targetSession, targetSchema }),

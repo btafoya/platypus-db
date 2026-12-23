@@ -43,7 +43,7 @@ impl DesignScript {
 
 /// The dialect shared by two sessions, or `different_databases` with `message` when they are
 /// databases of different kinds: schemas and tables are compared only between the same kind.
-fn shared_dialect(
+pub(super) fn shared_dialect(
     state: &AppState,
     source_session: u64,
     target_session: u64,
@@ -73,7 +73,7 @@ pub fn table_script(
     Ok(DesignScript::new(dialect, script))
 }
 
-/// A script from [`compare_schemas`] as the text of a Flyway migration or a Liquibase changelog.
+/// A script from [`schema_script`] as the text of a Flyway migration or a Liquibase changelog.
 #[tauri::command]
 #[must_use]
 pub fn schema_changelog(
@@ -169,32 +169,6 @@ pub async fn lint_schema(
     let conn = state.live(session_id).await?;
     let tables = platypus_schema::read_tables(conn.as_ref(), &schema, None).await?;
     Ok(platypus_schema::lint(dialect, &schema, &tables))
-}
-
-/// The script that makes `target_schema` on the target session like `source_schema` on the
-/// source session, in the target's dialect.
-#[tauri::command]
-pub async fn compare_schemas(
-    state: State<'_, AppState>,
-    source_session: u64,
-    source_schema: String,
-    target_session: u64,
-    target_schema: String,
-) -> CommandResult<DesignScript> {
-    let dialect = shared_dialect(
-        &state,
-        source_session,
-        target_session,
-        "Schemas can be compared only between databases of the same kind.",
-    )?;
-    let source = state.live(source_session).await?;
-    let target = state.live(target_session).await?;
-    let wanted = platypus_schema::load_designs(source.as_ref(), dialect, &source_schema).await?;
-    let current = platypus_schema::load_designs(target.as_ref(), dialect, &target_schema).await?;
-    let script =
-        platypus_schema::compare(dialect, &target_schema, &source_schema, &wanted, &current)
-            .map_err(|e| CommandError::new("invalid_design", e))?;
-    Ok(DesignScript::new(dialect, script))
 }
 
 /// What differs between `source_schema` on the source session and `target_schema` on the

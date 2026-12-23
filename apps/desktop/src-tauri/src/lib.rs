@@ -642,7 +642,6 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         commands::schema::apply_table_script,
         commands::schema::schema_tables,
         commands::schema::lint_schema,
-        commands::schema::compare_schemas,
         commands::schema::compare_schema_changes,
         commands::schema::schema_script,
         commands::schema::erd_script,
