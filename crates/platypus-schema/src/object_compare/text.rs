@@ -11,7 +11,8 @@ use platypus_sql::{Dialect, Lexer, TokenKind};
 pub(super) enum Kind {
     /// A keyword or a bare name, lower-cased.
     Word,
-    /// A quoted name without its quotes, lower-cased.
+    /// A quoted name without its quotes; lower-cased where the dialect does not tell the case
+    /// of a quoted name from an unquoted one (see [`fold_quoted`]).
     Quoted,
     /// A string literal or a dollar-quoted body, as it was written.
     Literal,
@@ -55,6 +56,23 @@ fn unquote(quoted: &str) -> String {
     inner.replace(&format!("{close}{close}"), &close.to_string())
 }
 
+/// What a quoted name compares as. Where a quoted name keeps its case (PostgreSQL folds
+/// unquoted names to lower case, Oracle to upper case) `"Total"` and `total` are different
+/// columns, and only a name that is what the unquoted spelling would fold to compares as the
+/// lower-case word; elsewhere (MySQL, SQL Server, SQLite, DuckDB) names are case-insensitive.
+fn fold_quoted(dialect: Dialect, name: &str) -> String {
+    let unquoted_form = match dialect {
+        Dialect::Postgres => name.to_lowercase(),
+        Dialect::Oracle => name.to_uppercase(),
+        _ => return name.to_lowercase(),
+    };
+    if unquoted_form == name {
+        name.to_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
 pub(super) fn tokenize(dialect: Dialect, sql: &str) -> Vec<Tok> {
     let mut out: Vec<Tok> = Vec::new();
     for tok in raw_tokens(dialect, sql) {
@@ -88,7 +106,7 @@ fn raw_tokens(dialect: Dialect, sql: &str) -> Vec<Tok> {
             let raw = t.text(sql);
             let (kind, text) = match t.kind {
                 TokenKind::Word => (Kind::Word, raw.to_lowercase()),
-                TokenKind::QuotedIdent => (Kind::Quoted, unquote(raw).to_lowercase()),
+                TokenKind::QuotedIdent => (Kind::Quoted, fold_quoted(dialect, &unquote(raw))),
                 TokenKind::String => (Kind::Literal, raw.to_owned()),
                 TokenKind::Symbol => (Kind::Symbol, raw.to_owned()),
                 _ => return None,
@@ -123,7 +141,83 @@ fn definer_at(dialect: Dialect, toks: &[Tok], i: usize) -> bool {
 /// Whether `toks[i..]` is `schema .`: the qualifier of a name in the schema `schema`
 /// (lower case).
 fn qualifier_at(toks: &[Tok], i: usize, schema: &str) -> bool {
-    toks[i].is_name() && toks[i].text == schema && toks.get(i + 1).is_some_and(|t| t.is_symbol("."))
+    toks[i].is_name()
+        && toks[i].text.to_lowercase() == schema
+        && toks.get(i + 1).is_some_and(|t| t.is_symbol("."))
+}
+
+/// Whether `toks[i]` is the body of a routine or trigger written as a literal: a
+/// dollar-quoted string, or the string after `AS` in PostgreSQL.
+fn is_body(dialect: Dialect, toks: &[Tok], i: usize) -> bool {
+    let t = &toks[i];
+    t.kind == Kind::Literal
+        && (t.text.starts_with('$')
+            || (dialect == Dialect::Postgres
+                && t.text.starts_with('\'')
+                && i > 0
+                && toks[i - 1].is_word("as")))
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `body` with each qualifier `from.` (the schema `from`, in any case, quoted or not, that
+/// starts a name: not preceded by a name character or a dot, and followed by one) replaced
+/// by `with` and a dot, or dropped when `with` is `None`; and whether there was one.
+fn requalify(body: &str, from: &str, with: Option<&str>) -> (String, bool) {
+    let chars: Vec<char> = body.chars().collect();
+    let name: Vec<char> = from.chars().collect();
+    let is_name_at = |i: usize| {
+        chars
+            .get(i..i + name.len())
+            .is_some_and(|w| w.iter().zip(&name).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+    };
+    let starts_name = |i: usize| chars.get(i).is_some_and(|c| is_ident_char(*c) || *c == '"');
+    let mut out = String::with_capacity(body.len());
+    let mut found = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let before_ok = i == 0 || !(is_ident_char(chars[i - 1]) || chars[i - 1] == '.');
+        let quoted = before_ok
+            && chars[i] == '"'
+            && is_name_at(i + 1)
+            && chars.get(i + 1 + name.len()) == Some(&'"')
+            && chars.get(i + 2 + name.len()) == Some(&'.')
+            && starts_name(i + 3 + name.len());
+        let plain = before_ok
+            && !name.is_empty()
+            && is_name_at(i)
+            && chars.get(i + name.len()) == Some(&'.')
+            && starts_name(i + name.len() + 1);
+        let skip = if quoted {
+            name.len() + 3
+        } else if plain {
+            name.len() + 1
+        } else {
+            0
+        };
+        if skip == 0 {
+            out.push(chars[i]);
+            i += 1;
+        } else {
+            found = true;
+            if let Some(with) = with {
+                out.push_str(with);
+                out.push('.');
+            }
+            i += skip;
+        }
+    }
+    (out, found)
+}
+
+/// Whether a routine or trigger body, written as a literal, names objects of the schema
+/// `schema` with a qualifier.
+pub(super) fn body_mentions(dialect: Dialect, sql: &str, schema: &str) -> bool {
+    let toks = tokenize(dialect, sql);
+    let schema = schema.to_lowercase();
+    (0..toks.len()).any(|i| is_body(dialect, &toks, i) && requalify(&toks[i].text, &schema, None).1)
 }
 
 /// A definition as a database that reformats it would still give it back the same: tokens
@@ -134,19 +228,22 @@ fn qualifier_at(toks: &[Tok], i: usize, schema: &str) -> bool {
 pub(super) fn normalize(dialect: Dialect, schema: &str, sql: &str) -> String {
     let toks = tokenize(dialect, sql);
     let schema = schema.to_lowercase();
-    let mut parts: Vec<&str> = Vec::with_capacity(toks.len());
+    let mut parts: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
         if qualifier_at(&toks, i, &schema) {
             i += 2;
         } else if definer_at(dialect, &toks, i) {
             i = after_definer(&toks, i + 2);
+        } else if is_body(dialect, &toks, i) {
+            parts.push(requalify(&toks[i].text, &schema, None).0.into());
+            i += 1;
         } else {
-            parts.push(&toks[i].text);
+            parts.push((&toks[i].text).into());
             i += 1;
         }
     }
-    while parts.last().is_some_and(|p| matches!(*p, ";" | "/")) {
+    while parts.last().is_some_and(|p| matches!(&**p, ";" | "/")) {
         parts.pop();
     }
     parts.join(" ")
@@ -160,6 +257,79 @@ pub(super) fn words(sql: &str) -> HashSet<String> {
         .filter(|w| !w.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// The names of the columns a view's `SELECT` gives, in order, as PostgreSQL writes it
+/// (`pg_get_viewdef`: a name is either aliased or a column reference); `None` when the select
+/// list cannot be read, e.g. a `*`.
+pub(super) fn view_columns(dialect: Dialect, sql: &str) -> Option<Vec<String>> {
+    let toks = tokenize(dialect, sql);
+    let first = toks.iter().position(|t| t.is_word("select"))? + 1;
+    let mut depth = 0_i32;
+    let mut items: Vec<Vec<&Tok>> = vec![Vec::new()];
+    for t in &toks[first..] {
+        if t.kind == Kind::Symbol {
+            match t.text.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                "," if depth == 0 => {
+                    items.push(Vec::new());
+                    continue;
+                }
+                ";" if depth == 0 => break,
+                _ => {}
+            }
+        }
+        if depth == 0
+            && t.kind == Kind::Word
+            && matches!(t.text.as_str(), "from" | "union" | "intersect" | "except")
+        {
+            break;
+        }
+        items.last_mut()?.push(t);
+    }
+    items
+        .into_iter()
+        .map(|item| {
+            // `distinct` and `all` belong to the first item only.
+            let item: Vec<&Tok> = item
+                .into_iter()
+                .skip_while(|t| t.is_word("distinct") || t.is_word("all"))
+                .collect();
+            let last = item.last()?;
+            if !last.is_name() {
+                return None;
+            }
+            let aliased = item.len() >= 3 && item[item.len() - 2].is_word("as");
+            let reference =
+                item.len() == 1 || (item.len() >= 3 && item[item.len() - 2].is_symbol("."));
+            (aliased || reference).then(|| last.text.clone())
+        })
+        .collect()
+}
+
+/// The part of a PostgreSQL routine's definition that `CREATE OR REPLACE` cannot change: the
+/// parameters (names, types, defaults) and what it returns, up to `LANGUAGE`, with the
+/// qualifier of `schema` left out.
+pub(super) fn routine_signature(dialect: Dialect, schema: &str, sql: &str) -> String {
+    let toks = tokenize(dialect, sql);
+    let schema = schema.to_lowercase();
+    let start = toks
+        .iter()
+        .position(|t| t.kind == Kind::Word && matches!(t.text.as_str(), "function" | "procedure"))
+        .map_or(toks.len(), |k| k + 1);
+    let mut parts: Vec<&str> = Vec::new();
+    let mut i = start;
+    while i < toks.len() && !toks[i].is_word("language") && !is_body(dialect, &toks, i) {
+        if qualifier_at(&toks, i, &schema) {
+            i += 2;
+        } else {
+            parts.push(&toks[i].text);
+            i += 1;
+        }
+    }
+    // The name comes first: it is the same on both sides, but its qualifier may not be.
+    parts.join(" ")
 }
 
 /// A change to the original text: `start..end` replaced by `with`.
@@ -216,6 +386,20 @@ pub(super) fn retarget(dialect: Dialect, sql: &str, target: &Target<'_>) -> (Str
                     with: quoted.clone(),
                 });
                 rewritten = true;
+            }
+        }
+    }
+    if from != to.to_lowercase() || target.schemas.0 != to {
+        for (i, tok) in toks.iter().enumerate() {
+            if is_body(dialect, &toks, i) {
+                let (body, found) = requalify(&tok.text, &from, Some(&quoted));
+                if found {
+                    edits.push(Edit {
+                        start: tok.start,
+                        end: tok.end,
+                        with: body,
+                    });
+                }
             }
         }
     }
@@ -335,7 +519,7 @@ mod tests {
     #[test]
     fn formatting_does_not_make_a_change() {
         let a = "CREATE OR REPLACE VIEW public.v AS\n SELECT a, b\n FROM public.t;";
-        let b = "create or replace view \"public\".\"V\" as select a,b from t -- comment\n";
+        let b = "create or replace view \"public\".\"v\" as select a,b from t -- comment\n";
         let na = normalize(Dialect::Postgres, "public", a);
         assert_eq!(na, "create or replace view v as select a , b from t");
         assert_eq!(na, normalize(Dialect::Postgres, "public", b));
@@ -412,13 +596,117 @@ mod tests {
         let (sql, rewritten) = retarget(Dialect::Sqlite, "CREATE VIEW v AS SELECT 1", &target);
         assert!(!rewritten);
         assert_eq!(sql, "CREATE VIEW two.v AS SELECT 1");
-        // Literals are not touched.
+        // Data literals are not touched.
         let (sql, _) = retarget(
             Dialect::Postgres,
             "CREATE VIEW one.v AS SELECT 'one.x'",
             &target,
         );
         assert_eq!(sql, "CREATE VIEW two.v AS SELECT 'one.x'");
+    }
+
+    #[test]
+    fn reads_the_columns_of_a_view() {
+        let cols = |s: &str| view_columns(Dialect::Postgres, s);
+        let names = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(
+            cols(
+                "CREATE OR REPLACE VIEW s.v AS\n SELECT t.a, t.b AS x, count(*) AS n, COALESCE(c, 0) AS \"C2\"\n FROM t WHERE a > 1"
+            ),
+            names(&["a", "x", "n", "C2"])
+        );
+        assert_eq!(
+            cols("CREATE VIEW v AS SELECT DISTINCT a, (b + 1) AS c FROM t UNION SELECT 1, 2"),
+            names(&["a", "c"])
+        );
+        assert_eq!(cols("CREATE VIEW v AS SELECT * FROM t"), None);
+        assert_eq!(cols("CREATE VIEW v AS SELECT a + 1 FROM t"), None);
+    }
+
+    #[test]
+    fn a_routine_signature_is_its_parameters_and_result() {
+        let sig = |s: &str| routine_signature(Dialect::Postgres, "a", s);
+        let one = "CREATE OR REPLACE FUNCTION a.f(x integer)\n RETURNS integer\n LANGUAGE sql\nAS $function$ SELECT 1 $function$";
+        let body = "CREATE OR REPLACE FUNCTION a.f(x integer)\n RETURNS integer\n LANGUAGE sql\nAS $function$ SELECT 2 $function$";
+        let result = "CREATE OR REPLACE FUNCTION a.f(x integer)\n RETURNS bigint\n LANGUAGE sql\nAS $function$ SELECT 1 $function$";
+        let param = "CREATE OR REPLACE FUNCTION a.f(y integer)\n RETURNS integer\n LANGUAGE sql\nAS $function$ SELECT 1 $function$";
+        assert_eq!(sig(one), sig(body));
+        assert_ne!(sig(one), sig(result));
+        assert_ne!(sig(one), sig(param));
+    }
+
+    #[test]
+    fn the_schema_in_a_routine_body_is_rewritten() {
+        let target = Target {
+            schemas: ("a", "b"),
+            qualify_name: true,
+            qualify_table: false,
+        };
+        let ddl = "CREATE FUNCTION a.f() RETURNS int LANGUAGE sql AS $$ SELECT count(*) FROM a.orders o JOIN other.a.x ON data.a.y = 1 WHERE note = 'x' $$";
+        let (sql, rewritten) = retarget(Dialect::Postgres, ddl, &target);
+        assert!(rewritten);
+        assert_eq!(
+            sql,
+            "CREATE FUNCTION b.f() RETURNS int LANGUAGE sql AS $$ SELECT count(*) FROM b.orders o JOIN other.a.x ON data.a.y = 1 WHERE note = 'x' $$"
+        );
+        assert!(body_mentions(Dialect::Postgres, ddl, "a"));
+        assert!(!body_mentions(Dialect::Postgres, ddl, "zzz"));
+        // The old single-quoted body after AS too, quoted qualifier included.
+        let (sql, _) = retarget(
+            Dialect::Postgres,
+            "CREATE FUNCTION a.f() RETURNS int AS 'SELECT 1 FROM \"A\".t' LANGUAGE sql",
+            &target,
+        );
+        assert!(sql.contains("FROM b.t"), "{sql}");
+        // A default, not a routine body, is left alone.
+        let (sql, _) = retarget(
+            Dialect::Postgres,
+            "CREATE VIEW a.v AS SELECT 'a.orders' AS x",
+            &target,
+        );
+        assert!(sql.contains("'a.orders'"), "{sql}");
+    }
+
+    #[test]
+    fn a_body_that_names_the_schema_compares_as_one_that_does_not() {
+        let src = "CREATE FUNCTION a.f() RETURNS int AS $$ SELECT count(*) FROM a.orders $$";
+        let dst = "CREATE FUNCTION b.f() RETURNS int AS $$ SELECT count(*) FROM b.orders $$";
+        assert_eq!(
+            normalize(Dialect::Postgres, "a", src),
+            normalize(Dialect::Postgres, "b", dst)
+        );
+        let still_a = "CREATE FUNCTION b.f() RETURNS int AS $$ SELECT count(*) FROM a.orders $$";
+        assert_ne!(
+            normalize(Dialect::Postgres, "a", src),
+            normalize(Dialect::Postgres, "b", still_a)
+        );
+    }
+
+    #[test]
+    fn quoted_names_keep_their_case_where_the_dialect_does() {
+        let pg = |s: &str| normalize(Dialect::Postgres, "public", s);
+        assert_ne!(pg("SELECT \"Total\" FROM t"), pg("SELECT total FROM t"));
+        assert_eq!(pg("SELECT \"total\" FROM t"), pg("SELECT TOTAL FROM t"));
+        let ora = |s: &str| normalize(Dialect::Oracle, "hr", s);
+        assert_ne!(ora("SELECT \"Total\" FROM t"), ora("SELECT total FROM t"));
+        assert_eq!(ora("SELECT \"TOTAL\" FROM t"), ora("SELECT total FROM t"));
+        // Case-insensitive names fold.
+        assert_eq!(
+            normalize(Dialect::MySql, "db", "SELECT `Total` FROM t"),
+            normalize(Dialect::MySql, "db", "SELECT total FROM t")
+        );
+        assert_eq!(
+            normalize(Dialect::SqlServer, "dbo", "SELECT [Total] FROM t"),
+            normalize(Dialect::SqlServer, "dbo", "SELECT total FROM t")
+        );
+        assert_eq!(
+            normalize(Dialect::Sqlite, "main", "SELECT \"Total\" FROM t"),
+            normalize(Dialect::Sqlite, "main", "SELECT total FROM t")
+        );
+        assert_eq!(
+            normalize(Dialect::DuckDb, "main", "SELECT \"Total\" FROM t"),
+            normalize(Dialect::DuckDb, "main", "SELECT total FROM t")
+        );
     }
 
     #[test]

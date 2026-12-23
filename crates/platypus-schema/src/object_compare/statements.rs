@@ -11,8 +11,8 @@ use platypus_sql::Dialect;
 
 use super::ObjectDef;
 use super::text::{
-    Target, arguments, bare, base_name, first_statement, or_replace, retarget, tokenize,
-    without_definer,
+    Target, arguments, bare, base_name, body_mentions, first_statement, or_replace, retarget,
+    routine_signature, tokenize, view_columns, without_definer,
 };
 
 /// The statements for one object: `drops` first, then `creates`, both in order.
@@ -123,10 +123,25 @@ pub(super) fn create_plan(
         qualify_table: dialect == Dialect::MySql && source.kind == ObjectKind::Trigger,
     };
     let (text, rewritten) = retarget(dialect, &source.ddl, &target);
-    let (replace, text) = definition(dialect, source.kind, &text);
+    let cannot_replace =
+        existing.is_some_and(|old| !replaces_in_place(dialect, schemas, source, old));
+    let (replace, text) = definition(dialect, source.kind, &text, cannot_replace);
     let mut plan = Plan::default();
+    if cannot_replace {
+        plan.warnings.push(format!(
+            "{} cannot be replaced in place (its columns or signature change): it is dropped and \
+             created again, so the objects that depend on it must be recreated.",
+            source.name
+        ));
+    }
     if rewritten {
         plan.warnings.push(rewritten_warning(schemas));
+    }
+    if body_mentions(dialect, &source.ddl, schemas.source) && schemas.source != schemas.target {
+        plan.warnings.push(format!(
+            "The body of {} names the schema {}: those references are written as {}.",
+            source.name, schemas.source, schemas.target
+        ));
     }
     if let (Replace::DropFirst, Some(old)) = (replace, existing) {
         plan.drops
@@ -143,8 +158,44 @@ fn rewritten_warning(schemas: Schemas<'_>) -> String {
     )
 }
 
-/// The `CREATE` statement of a view, routine or trigger as the dialect replaces it, and how.
-fn definition(dialect: Dialect, kind: ObjectKind, text: &str) -> (Replace, String) {
+/// Whether `CREATE OR REPLACE` can turn `old` into `source`. PostgreSQL refuses it for a view
+/// that drops, renames or reorders columns (it only appends) and for a routine whose
+/// parameter names or return type change; the other dialects replace without such limits.
+fn replaces_in_place(
+    dialect: Dialect,
+    schemas: Schemas<'_>,
+    source: &ObjectDef,
+    old: &ObjectDef,
+) -> bool {
+    if dialect != Dialect::Postgres {
+        return true;
+    }
+    match source.kind {
+        ObjectKind::View => {
+            match (
+                view_columns(dialect, &old.ddl),
+                view_columns(dialect, &source.ddl),
+            ) {
+                (Some(old), Some(new)) => new.starts_with(&old),
+                _ => false,
+            }
+        }
+        ObjectKind::Function | ObjectKind::Procedure => {
+            routine_signature(dialect, schemas.target, &old.ddl)
+                == routine_signature(dialect, schemas.source, &source.ddl)
+        }
+        _ => true,
+    }
+}
+
+/// The `CREATE` statement of a view, routine or trigger as the dialect replaces it, and how;
+/// `drop_first` when the dialect's `OR REPLACE` cannot do this change.
+fn definition(
+    dialect: Dialect,
+    kind: ObjectKind,
+    text: &str,
+    drop_first: bool,
+) -> (Replace, String) {
     let plsql = matches!(
         kind,
         ObjectKind::Function | ObjectKind::Procedure | ObjectKind::Trigger
@@ -152,7 +203,7 @@ fn definition(dialect: Dialect, kind: ObjectKind, text: &str) -> (Replace, Strin
     match dialect {
         Dialect::Postgres => {
             let text = bare(text, false);
-            if matches!(kind, ObjectKind::MaterializedView | ObjectKind::Trigger) {
+            if drop_first || matches!(kind, ObjectKind::MaterializedView | ObjectKind::Trigger) {
                 (Replace::DropFirst, text)
             } else {
                 (Replace::InPlace, or_replace(dialect, &text, "REPLACE"))

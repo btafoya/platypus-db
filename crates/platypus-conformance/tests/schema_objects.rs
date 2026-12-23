@@ -317,6 +317,81 @@ async fn postgres_objects_round_trip() {
     }
 }
 
+const PG_REPLACE_SOURCE: &[&str] = &[
+    "CREATE TABLE S.t (id int PRIMARY KEY, a text, \"Total\" int)",
+    "CREATE VIEW S.loses AS SELECT id FROM S.t",
+    "CREATE VIEW S.grows AS SELECT id, a FROM S.t",
+    "CREATE VIEW S.renames AS SELECT id AS key, a FROM S.t",
+    "CREATE FUNCTION S.ret(x int) RETURNS text LANGUAGE sql AS $$ SELECT x::text $$",
+    "CREATE FUNCTION S.count_t() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM S.t $$",
+];
+
+const PG_REPLACE_TARGET: &[&str] = &[
+    "CREATE TABLE S.t (id int PRIMARY KEY, a text, \"Total\" int)",
+    "CREATE VIEW S.loses AS SELECT id, a FROM S.t",
+    "CREATE VIEW S.grows AS SELECT id FROM S.t",
+    "CREATE VIEW S.renames AS SELECT id, a FROM S.t",
+    "CREATE FUNCTION S.ret(x int) RETURNS int LANGUAGE sql AS $$ SELECT x $$",
+    "CREATE FUNCTION S.count_t() RETURNS bigint LANGUAGE sql AS $$ SELECT 0::bigint $$",
+];
+
+/// `CREATE OR REPLACE` cannot drop or rename the columns of a view nor change what a
+/// function returns or its parameter names: those are dropped and created again, the others
+/// replaced in place, and a function body that names the source schema is rewritten.
+#[tokio::test]
+async fn postgres_replacements_that_need_a_drop_round_trip() {
+    let _serial = SERIAL.lock().await;
+    let Some(conn) = connect(
+        "PLATYPUS_TEST_PG_URL",
+        "postgres://platypus:platypus@localhost:55432/platypus?sslmode=disable",
+    )
+    .await
+    else {
+        return;
+    };
+    let conn = &*conn;
+    let d = Dialect::Postgres;
+    seed(conn, d, SRC, PG_REPLACE_SOURCE).await;
+    seed(conn, d, DST, PG_REPLACE_TARGET).await;
+    let p = Pair {
+        name: "postgres",
+        dialect: d,
+        source: conn,
+        target: conn,
+        source_schema: SRC,
+        target_schema: DST,
+    };
+    let text = round_trip(
+        &p,
+        &[
+            ("view:loses", Changed),
+            ("view:grows", Changed),
+            ("view:renames", Changed),
+            ("function:ret(x integer)", Changed),
+            ("function:count_t()", Changed),
+        ],
+    )
+    .await;
+    for dropped in [
+        "VIEW IF EXISTS qa5o_dst.loses",
+        "VIEW IF EXISTS qa5o_dst.renames",
+        "FUNCTION IF EXISTS qa5o_dst.ret(x integer)",
+    ] {
+        assert!(text.contains(&format!("DROP {dropped}")), "{text}");
+    }
+    assert!(
+        !text.contains("DROP VIEW IF EXISTS qa5o_dst.grows"),
+        "{text}"
+    );
+    let counted = value(conn, &format!("SELECT {DST}.count_t()")).await;
+    assert_eq!(counted, "0");
+    for name in [SRC, DST] {
+        run(conn, &format!("DROP SCHEMA {name} CASCADE"))
+            .await
+            .unwrap();
+    }
+}
+
 const MYSQL_SOURCE: &[&str] = &[
     "CREATE TABLE S.t (id INT PRIMARY KEY AUTO_INCREMENT, a VARCHAR(20))",
     "CREATE TABLE S.log (msg VARCHAR(20))",

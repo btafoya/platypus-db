@@ -417,3 +417,147 @@ async fn sqlite_round_trip_shows_no_difference_after_the_script() {
         .unwrap();
     assert!(again.changes.is_empty(), "{again:#?}");
 }
+
+fn changed_statements(dialect: Dialect, source: ObjectDef, target: ObjectDef) -> ObjectChange {
+    let planned = plan_objects(dialect, SCHEMAS, &[source], &[target]);
+    assert_eq!(planned.len(), 1);
+    planned.into_iter().next().unwrap().change
+}
+
+#[test]
+fn a_postgres_view_that_only_adds_columns_is_replaced_in_place() {
+    let change = changed_statements(
+        Dialect::Postgres,
+        def(
+            ObjectKind::View,
+            "v",
+            None,
+            "CREATE OR REPLACE VIEW src.v AS\n SELECT t.a, t.b\n FROM src.t",
+        ),
+        def(
+            ObjectKind::View,
+            "v",
+            None,
+            "CREATE OR REPLACE VIEW dst.v AS\n SELECT t.a\n FROM dst.t",
+        ),
+    );
+    assert_eq!(change.statements.len(), 1, "{:?}", change.statements);
+    assert!(change.statements[0].starts_with("CREATE OR REPLACE VIEW dst.v"));
+}
+
+#[test]
+fn a_postgres_view_that_loses_or_reorders_a_column_is_dropped_first() {
+    for (new, old) in [
+        ("SELECT t.a FROM src.t", "SELECT t.a, t.b FROM dst.t"),
+        ("SELECT t.b, t.a FROM src.t", "SELECT t.a, t.b FROM dst.t"),
+        ("SELECT t.a AS x FROM src.t", "SELECT t.a FROM dst.t"),
+    ] {
+        let change = changed_statements(
+            Dialect::Postgres,
+            def(
+                ObjectKind::View,
+                "v",
+                None,
+                &format!("CREATE OR REPLACE VIEW src.v AS\n {new}"),
+            ),
+            def(
+                ObjectKind::View,
+                "v",
+                None,
+                &format!("CREATE OR REPLACE VIEW dst.v AS\n {old}"),
+            ),
+        );
+        assert_eq!(change.statements[0], "DROP VIEW IF EXISTS dst.v", "{new}");
+        assert!(change.statements[1].starts_with("CREATE OR REPLACE VIEW dst.v"));
+        assert!(
+            change.warnings.iter().any(|w| w.contains("recreated")),
+            "{:?}",
+            change.warnings
+        );
+    }
+}
+
+#[test]
+fn a_postgres_function_that_changes_its_result_or_parameter_names_is_dropped_first() {
+    let function = |schema: &str, params: &str, returns: &str, body: &str| {
+        def(
+            ObjectKind::Function,
+            "f(integer)",
+            None,
+            &format!(
+                "CREATE OR REPLACE FUNCTION {schema}.f({params})\n RETURNS {returns}\n LANGUAGE sql\nAS $function$ {body} $function$"
+            ),
+        )
+    };
+    // The body alone: replaced in place.
+    let same = changed_statements(
+        Dialect::Postgres,
+        function("src", "x integer", "integer", "SELECT 2"),
+        function("dst", "x integer", "integer", "SELECT 1"),
+    );
+    assert_eq!(same.statements.len(), 1);
+    for (params, returns) in [("x integer", "bigint"), ("y integer", "integer")] {
+        let change = changed_statements(
+            Dialect::Postgres,
+            function("src", params, returns, "SELECT 2"),
+            function("dst", "x integer", "integer", "SELECT 1"),
+        );
+        assert_eq!(
+            change.statements[0],
+            "DROP FUNCTION IF EXISTS dst.f(integer)"
+        );
+        assert!(change.statements[1].starts_with("CREATE OR REPLACE FUNCTION dst.f("));
+        assert!(
+            change.warnings.iter().any(|w| w.contains("recreated")),
+            "{:?}",
+            change.warnings
+        );
+    }
+}
+
+#[test]
+fn other_dialects_replace_a_view_whatever_its_columns() {
+    let change = changed_statements(
+        Dialect::MySql,
+        def(
+            ObjectKind::View,
+            "v",
+            None,
+            "CREATE VIEW `v` AS select 1 AS `a`",
+        ),
+        def(
+            ObjectKind::View,
+            "v",
+            None,
+            "CREATE VIEW `v` AS select 1 AS `a`, 2 AS `b`",
+        ),
+    );
+    assert_eq!(change.statements.len(), 1);
+    assert!(change.statements[0].starts_with("CREATE OR REPLACE VIEW"));
+}
+
+#[test]
+fn a_function_body_that_names_the_source_schema_is_rewritten_with_a_warning() {
+    let change = changed_statements(
+        Dialect::Postgres,
+        def(
+            ObjectKind::Function,
+            "f()",
+            None,
+            "CREATE OR REPLACE FUNCTION src.f()\n RETURNS integer\n LANGUAGE sql\nAS $function$ SELECT count(*)::int FROM src.orders $function$",
+        ),
+        def(
+            ObjectKind::Function,
+            "f()",
+            None,
+            "CREATE OR REPLACE FUNCTION dst.f()\n RETURNS integer\n LANGUAGE sql\nAS $function$ SELECT 0 $function$",
+        ),
+    );
+    let create = change.statements.last().unwrap();
+    assert!(create.contains("FROM dst.orders"), "{create}");
+    assert!(
+        change.warnings.iter().any(|w| w.contains("body of f()")),
+        "{:?}",
+        change.warnings
+    );
+}
