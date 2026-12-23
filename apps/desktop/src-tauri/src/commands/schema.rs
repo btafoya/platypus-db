@@ -197,6 +197,65 @@ pub async fn compare_schemas(
     Ok(DesignScript::new(dialect, script))
 }
 
+/// What differs between `source_schema` on the source session and `target_schema` on the
+/// target session: tables, views, routines, triggers and sequences, with their definitions.
+#[tauri::command]
+pub async fn compare_schema_changes(
+    state: State<'_, AppState>,
+    source_session: u64,
+    source_schema: String,
+    target_session: u64,
+    target_schema: String,
+) -> CommandResult<platypus_schema::SchemaChanges> {
+    let dialect = shared_dialect(
+        &state,
+        source_session,
+        target_session,
+        "Schemas can be compared only between databases of the same kind.",
+    )?;
+    let source = state.live(source_session).await?;
+    let target = state.live(target_session).await?;
+    Ok(platypus_schema::compare_changes(
+        source.as_ref(),
+        target.as_ref(),
+        dialect,
+        &source_schema,
+        &target_schema,
+    )
+    .await?)
+}
+
+/// The script that makes only the differences in `selected` (ids from
+/// [`compare_schema_changes`]) on the target like the source.
+#[tauri::command]
+pub async fn schema_script(
+    state: State<'_, AppState>,
+    source_session: u64,
+    source_schema: String,
+    target_session: u64,
+    target_schema: String,
+    selected: Vec<String>,
+) -> CommandResult<DesignScript> {
+    let dialect = shared_dialect(
+        &state,
+        source_session,
+        target_session,
+        "Schemas can be compared only between databases of the same kind.",
+    )?;
+    let source = state.live(source_session).await?;
+    let target = state.live(target_session).await?;
+    let script = platypus_schema::schema_script(
+        source.as_ref(),
+        target.as_ref(),
+        dialect,
+        &source_schema,
+        &target_schema,
+        &selected,
+    )
+    .await?;
+    Ok(DesignScript::new(dialect, script))
+}
+
 /// The script for the edits made on an ER diagram of `schema`: the wanted design of each
 /// table created or changed, and the tables dropped, against the tables as they are now.
 #[tauri::command]
