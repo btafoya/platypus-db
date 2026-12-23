@@ -132,7 +132,7 @@ blocco cade.
 | T — Revisione UX | ✅ completato |
 | U — Esportazione delle connessioni | ✅ completato |
 | V — Gestione dei database | 🔒 Claude · claude/database-management-ui-plan-qwwh7w · 2026-11-17 |
-| W — Confronto schemi e sincronizzazione dati | libero |
+| W — Confronto schemi e sincronizzazione dati | 🔒 Claude · claude/database-management-ui-plan-qwwh7w · 2026-12-23 |
 | Progetti (spazi di lavoro) | ✅ fatto (parte B) |
 
 ### Gruppo A — Modifica dei dati
