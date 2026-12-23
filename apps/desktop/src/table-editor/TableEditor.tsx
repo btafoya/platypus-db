@@ -106,7 +106,7 @@ export function TableEditor({ tab, connection, active, sideSession, catalog, onN
     try {
       const sid = await sideSession();
       if (sid === null) return;
-      await api.applyTableScript(sid, ready.script);
+      await api.applyTableScript(sid, ready.script, true);
       if (original) {
         if (original.name !== design.name) {
           const where = { connectionId: connection.id, database: tab.database ?? null, schema: tab.schema, kind: "table" as const };

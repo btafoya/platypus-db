@@ -54,7 +54,7 @@ export function ApplySyncDialog({ connection, database, title, statements, onFin
       if (sid === null) return;
       const request = await check(connection, await checked(connection, statements), async () => sid);
       if (request && !(await new Promise<boolean>((resolve) => setGuard({ request, resolve })))) return;
-      const applied = await api.applyDataSync(sid, statements);
+      const applied = await api.applyDataSync(sid, statements, true);
       result = { ok: true, done: applied.done, warning: applied.warning ?? undefined };
     } catch (e) {
       result = { ok: false, error: toCommandError(e).message };

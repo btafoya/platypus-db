@@ -264,7 +264,7 @@ async function tableLevel(page) {
   await page.waitFor(`${apply} === null`);
   await closeCompare(page);
   const ro = await session(page, RO_ID);
-  const refused = await invoke(page, "apply_data_sync", { targetSession: ro, statements: [`DELETE FROM ${DST}.prod_t`] });
+  const refused = await invoke(page, "apply_data_sync", { targetSession: ro, statements: [`DELETE FROM ${DST}.prod_t`], confirmed: true });
   assert.match(refused.err ?? "", /read-only/);
   assert.equal(psql(`SELECT count(*) FROM ${DST}.prod_t`).trim(), "1", "the read-only connection changed nothing");
 
@@ -288,6 +288,18 @@ async function tableLevel(page) {
   assert.equal(psql(`SELECT v FROM ${DST}.prod_t`).trim(), "new");
   await closeApply(page);
   await closeCompare(page);
+
+  // The backend asks too: a call that skips the dialog is refused on a production target, naming
+  // the statement that changes every row, and changes nothing; confirmed, it runs.
+  const prod = await session(page, PROD_ID);
+  const denied = await invoke(page, "apply_data_sync", { targetSession: prod, statements: [`DELETE FROM ${DST}.prod_t`, `UPDATE ${DST}.prod_t SET v = 'x' WHERE id = 1`], confirmed: false });
+  assert.match(denied.err ?? "", /production connection/);
+  assert.match(denied.err ?? "", /1 statement\(s\) change every row of a table: DELETE FROM/);
+  assert.doesNotMatch(denied.err ?? "", /WHERE id = 1/, "a statement with a WHERE is not listed");
+  assert.equal(psql(`SELECT v FROM ${DST}.prod_t`).trim(), "new", "refused: nothing changed");
+  const direct = await invoke(page, "apply_data_sync", { targetSession: prod, statements: [`UPDATE ${DST}.prod_t SET v = 'direct'`], confirmed: true });
+  assert.equal(direct.err ?? null, null);
+  assert.equal(psql(`SELECT v FROM ${DST}.prod_t`).trim(), "direct", "confirmed: it runs");
 }
 
 const row = (table) => `${sync}.querySelector('tr[data-table="${table}"]')`;

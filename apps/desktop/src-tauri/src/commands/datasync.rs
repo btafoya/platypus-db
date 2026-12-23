@@ -71,15 +71,18 @@ pub struct ApplyResult {
 }
 
 /// Runs `statements` on the target session in one transaction, rolled back on the first error
-/// (which names the statement). A read-only connection refuses them; the confirmations for a
-/// production connection are asked by the dialog, as for [`super::schema::apply_table_script`].
+/// (which names the statement). A read-only connection refuses them, and a production one
+/// unless `confirmed`: the dialog says so once it showed the statements, and the refusal names
+/// the `UPDATE` and `DELETE` without `WHERE` among them.
 #[tauri::command]
 pub async fn apply_data_sync(
     state: State<'_, AppState>,
     target_session: u64,
     statements: Vec<String>,
+    confirmed: bool,
 ) -> CommandResult<ApplyResult> {
     state.writable(target_session)?;
+    state.confirmed_on_production(target_session, &statements, confirmed)?;
     let conn = state.live(target_session).await?;
     one_off(&conn, async {
         apply_statements(conn.as_ref(), &statements)

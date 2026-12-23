@@ -221,7 +221,7 @@ export function CompareResult({ sides, result, output, onOutput, onBack, onClose
     setError(null);
     try {
       // The error names the statement that failed and those that ran before it.
-      await api.applyTableScript(sessions.target, ready.script);
+      await api.applyTableScript(sessions.target, ready.script, true);
       setApplied(statementCount(ready.script));
       setConfirming(false);
       requestNavigatorRefresh({ connectionId: target.id, database: sides.targetDatabase, schema: targetSchema });

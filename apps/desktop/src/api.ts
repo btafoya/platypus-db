@@ -3138,8 +3138,9 @@ export const api = {
   /** The statements that create the object `form` describes; fails with `invalid_form` and a message when the database cannot. */
   objectFormSql: (driver: DriverKind, schema: string, form: ObjectForm) =>
     invoke<string[]>("object_form_sql", { driver, schema, form }),
-  applyTableScript: (sessionId: number, script: TableScript) =>
-    invoke<void>("apply_table_script", { sessionId, script }),
+  /** `confirmed`: the dialog showed the script and the user agreed; a production connection refuses it otherwise. */
+  applyTableScript: (sessionId: number, script: TableScript, confirmed: boolean) =>
+    invoke<void>("apply_table_script", { sessionId, script, confirmed }),
   /** The tables of `schema` with their details: those in `tables`, or all when null. */
   schemaTables: (sessionId: number, schema: string, tables: string[] | null) =>
     invoke<SchemaTable[]>("schema_tables", { sessionId, schema, tables }),
@@ -3172,7 +3173,9 @@ export const api = {
     options: CompareOptions,
   ) => invoke<SchemaStatements>("schema_data_statements", { sourceSession, sourceSchema, targetSession, targetSchema, tables, options }),
   /** Runs the statements on the target in one transaction, rolled back on the first error. */
-  applyDataSync: (targetSession: number, statements: string[]) => invoke<{ done: number; warning: string | null }>("apply_data_sync", { targetSession, statements }),
+  /** `confirmed`: the dialog showed the statements and the user agreed; a production connection refuses them otherwise. */
+  applyDataSync: (targetSession: number, statements: string[], confirmed: boolean) =>
+    invoke<{ done: number; warning: string | null }>("apply_data_sync", { targetSession, statements, confirmed }),
   /** Takes a snapshot of the schema's structure; nothing is stored if it is the same as the latest. */
   takeSchemaSnapshot: (sessionId: number, connectionId: string, database: string | null, schema: string, label: string | null) =>
     invoke<SnapshotTaken>("take_schema_snapshot", { sessionId, connectionId, database, schema, label }),

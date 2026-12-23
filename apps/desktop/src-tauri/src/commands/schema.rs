@@ -113,14 +113,23 @@ pub fn object_form_sql(
         .map_err(|e| CommandError::new("invalid_form", e))
 }
 
-/// Runs a script from [`table_script`] on the session and commits it (see [`one_off`]).
+/// Runs a script from [`table_script`] on the session and commits it (see [`one_off`]). A
+/// production connection refuses it unless `confirmed`: the dialog says so once it showed the
+/// script.
 #[tauri::command]
 pub async fn apply_table_script(
     state: State<'_, AppState>,
     session_id: u64,
     script: Script,
+    confirmed: bool,
 ) -> CommandResult<()> {
     state.writable(session_id)?;
+    let all: Vec<String> = [&script.before, &script.statements, &script.after]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    state.confirmed_on_production(session_id, &all, confirmed)?;
     let conn = state.live(session_id).await?;
     one_off(&conn, async {
         platypus_schema::apply(conn.as_ref(), &script)
