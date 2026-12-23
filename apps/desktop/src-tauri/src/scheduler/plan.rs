@@ -129,6 +129,10 @@ pub struct Run {
     /// Started with "Run now".
     #[serde(default)]
     pub manual: bool,
+    /// A comparison that failed by finding differences, not by an error: trying again would
+    /// find the same, so it is not retried.
+    #[serde(default)]
+    pub drift: bool,
 }
 
 impl Schedule {

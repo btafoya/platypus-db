@@ -47,6 +47,8 @@ interface Props {
   onActive: (profile: CompareProfile) => void;
   output: Output;
   onOutput: (output: Output) => void;
+  /** Whether the comparison detected renamed columns: the script and a saved profile follow it. */
+  detectRenames: boolean;
   onBack: () => void;
   onClose: () => void;
   /** Compares again: after the script was applied. */
@@ -158,7 +160,7 @@ function ChangeList(props: {
 
 /** The result of a comparison: the differences to tick, their definitions side by side, the
  *  script of the ticked ones, and what to do with it: open it, save it or apply it. */
-export function CompareResult({ sides, result, profiles, active: profile, onActive, output, onOutput, onBack, onClose, onAgain }: Props) {
+export function CompareResult({ sides, result, profiles, active: profile, onActive, output, onOutput, detectRenames, onBack, onClose, onAgain }: Props) {
   const { connection, schema, target, targetSchema, sessions } = sides;
   const [selected, setSelected] = useState(() => withoutExcluded(defaultSelection(result.changes), profile?.excluded ?? []));
   const [filter, setFilter] = useState("");
@@ -182,7 +184,7 @@ export function CompareResult({ sides, result, profiles, active: profile, onActi
     setPreview({ state: "loading" });
     const timer = setTimeout(() => {
       api
-        .schemaScript(sessions.source, schema, sessions.target, targetSchema, ids)
+        .schemaScript(sessions.source, schema, sessions.target, targetSchema, ids, detectRenames)
         .then(({ script, sql }) => current && setPreview({ state: "ready", script, sql }))
         .catch((e) => current && setPreview({ state: "error", message: toCommandError(e).message }));
     }, 250);
@@ -336,6 +338,7 @@ export function CompareResult({ sides, result, profiles, active: profile, onActi
             source: sideOf(connection.id, sides.database, schema),
             target: sideOf(target.id, sides.targetDatabase, targetSchema),
             output,
+            detect_renames: detectRenames,
             excluded: unticked(result.changes.map((c) => c.id), selected),
             data: null,
           })}

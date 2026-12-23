@@ -74,6 +74,9 @@ pub struct ApplyResult {
 /// (which names the statement). A read-only connection refuses them, and a production one
 /// unless `confirmed`: the dialog says so once it showed the statements, and the refusal names
 /// the `UPDATE` and `DELETE` without `WHERE` among them.
+///
+/// `confirmed` is a guard against a caller that forgets to show the statements first, not an
+/// authentication: the webview is trusted, so it can set the flag itself.
 #[tauri::command]
 pub async fn apply_data_sync(
     state: State<'_, AppState>,

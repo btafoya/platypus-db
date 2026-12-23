@@ -358,7 +358,7 @@ async fn sqlite_round_trip_shows_no_difference_after_the_script() {
         ),
     )
     .await;
-    let found = compare_changes(&source, &target, Dialect::Sqlite, "main", "main")
+    let found = compare_changes(&source, &target, Dialect::Sqlite, "main", "main", false)
         .await
         .unwrap();
     let ids: Vec<(&str, ChangeKind)> = found
@@ -401,19 +401,28 @@ async fn sqlite_round_trip_shows_no_difference_after_the_script() {
         "main",
         "main",
         &["view:old".to_owned()],
+        false,
     )
     .await
     .unwrap();
     assert_eq!(one.statements, ["DROP VIEW IF EXISTS main.old"]);
 
     let ids: Vec<String> = found.changes.iter().map(|c| c.id.clone()).collect();
-    let script = schema_script(&source, &target, Dialect::Sqlite, "main", "main", &ids)
-        .await
-        .unwrap();
+    let script = schema_script(
+        &source,
+        &target,
+        Dialect::Sqlite,
+        "main",
+        "main",
+        &ids,
+        false,
+    )
+    .await
+    .unwrap();
     crate::apply(&target, &script)
         .await
         .unwrap_or_else(|e| panic!("{e:?}\n{script:#?}"));
-    let again = compare_changes(&source, &target, Dialect::Sqlite, "main", "main")
+    let again = compare_changes(&source, &target, Dialect::Sqlite, "main", "main", false)
         .await
         .unwrap();
     assert!(again.changes.is_empty(), "{again:#?}");

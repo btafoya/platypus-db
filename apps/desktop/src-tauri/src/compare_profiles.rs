@@ -71,6 +71,10 @@ pub struct CompareProfile {
     /// user unticked: a run keeps them unticked.
     #[serde(default)]
     pub excluded: Vec<String>,
+    /// Whether a schema comparison turns a column that looks renamed into a rename (off by
+    /// default: it can keep old data under a new meaning).
+    #[serde(default)]
+    pub detect_renames: bool,
     /// The choices of a data comparison.
     #[serde(default)]
     pub data: Option<DataChoices>,
@@ -273,8 +277,21 @@ mod tests {
                 "table:a".to_owned(),
                 "view:b".to_owned(),
             ],
+            detect_renames: false,
             data: None,
         }
+    }
+
+    #[test]
+    fn a_profile_saved_before_rename_detection_loads_with_it_off() {
+        let json = format!(
+            r#"{{"id":"{}","name":"old","kind":"schema","source":{{"connection_id":"{}","schema":"a"}},"target":{{"connection_id":"{}","schema":"b"}}}}"#,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        );
+        let profile: CompareProfile = serde_json::from_str(&json).unwrap();
+        assert!(!profile.detect_renames);
     }
 
     fn everything(_: Uuid) -> bool {

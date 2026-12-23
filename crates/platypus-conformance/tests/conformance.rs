@@ -8485,7 +8485,7 @@ async fn compares_and_lints_schemas() {
             }],
             ..TableDesign::default()
         });
-        let script = platypus_schema::compare(d, &b.schema, &b.schema, &wanted, &current)
+        let script = platypus_schema::compare(d, &b.schema, &b.schema, &wanted, &current, false)
             .unwrap_or_else(|e| panic!("{}: {e}", b.name));
         assert_eq!(script.statements.len(), 2, "{}: {}", b.name, script.text(d));
         apply_script(b, &*conn, &script).await;
@@ -8501,10 +8501,10 @@ async fn compares_and_lints_schemas() {
         assert_eq!(unindexed, d != Dialect::MySql, "{}: {findings:?}", b.name);
 
         let now = schema_designs(b, &*conn).await;
-        let same = platypus_schema::compare(d, &b.schema, &b.schema, &now, &now)
+        let same = platypus_schema::compare(d, &b.schema, &b.schema, &now, &now, false)
             .unwrap_or_else(|e| panic!("{}: {e}", b.name));
         assert_eq!(same.statements, Vec::<String>::new(), "{}", b.name);
-        let script = platypus_schema::compare(d, &b.schema, &b.schema, &current, &now)
+        let script = platypus_schema::compare(d, &b.schema, &b.schema, &current, &now, false)
             .unwrap_or_else(|e| panic!("{}: {e}", b.name));
         assert_eq!(script.statements.len(), 2, "{}: {}", b.name, script.text(d));
         assert!(
@@ -8952,7 +8952,7 @@ async fn qa3_compare(conn: &dyn Connection, driver: DriverKind) -> platypus_sche
     let dst = platypus_schema::load_designs(conn, d, QA3_DST)
         .await
         .unwrap();
-    platypus_schema::compare(d, QA3_DST, QA3_SRC, &src, &dst).unwrap()
+    platypus_schema::compare(d, QA3_DST, QA3_SRC, &src, &dst, false).unwrap()
 }
 
 /// Runs `script` as the SQL editor does: its text, one statement after the other.

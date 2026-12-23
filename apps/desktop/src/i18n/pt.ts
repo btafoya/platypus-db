@@ -2347,6 +2347,7 @@ const pt: Record<string, string> = {
   "Auth token": "Token de autenticação",
   // Group I: schema changelog
   "Output": "Saída",
+  "Detect renamed columns (check the result)": "Detectar colunas renomeadas (verifique o resultado)",
   "Flyway migration…": "Migração do Flyway…",
   "Liquibase changelog…": "Changelog do Liquibase…",
   // Group I: ER diagram full screen

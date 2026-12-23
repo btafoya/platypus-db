@@ -2142,6 +2142,8 @@ export interface CompareProfile {
   output?: "editor" | "flyway" | "liquibase" | null;
   /** The ids of the differences (schemas) or the tables (schema data sync) left unticked. */
   excluded: string[];
+  /** Whether a schema comparison turns a column that looks renamed into a rename (off when missing). */
+  detect_renames?: boolean;
   data?: CompareDataChoices | null;
 }
 
@@ -3190,11 +3192,11 @@ export const api = {
   migrationStatus: (sessionId: number, schema: string, folder: string) =>
     invoke<MigrationToolStatus[]>("migration_status", { sessionId, schema, folder }),
   /** The objects that differ between two schemas, each with its definition on both sides. */
-  compareSchemaChanges: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string) =>
-    invoke<SchemaChanges>("compare_schema_changes", { sourceSession, sourceSchema, targetSession, targetSchema }),
+  compareSchemaChanges: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string, detectRenames = false) =>
+    invoke<SchemaChanges>("compare_schema_changes", { sourceSession, sourceSchema, targetSession, targetSchema, detectRenames }),
   /** The script that makes the target like the source for the objects in `selected` (ids of `compareSchemaChanges`) only. */
-  schemaScript: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string, selected: string[]) =>
-    invoke<{ script: TableScript; sql: string }>("schema_script", { sourceSession, sourceSchema, targetSession, targetSchema, selected }),
+  schemaScript: (sourceSession: number, sourceSchema: string, targetSession: number, targetSchema: string, selected: string[], detectRenames = false) =>
+    invoke<{ script: TableScript; sql: string }>("schema_script", { sourceSession, sourceSchema, targetSession, targetSchema, selected, detectRenames }),
   /** The script for the edits made on an ER diagram: the tables created or changed, and those dropped. */
   erdScript: (sessionId: number, schema: string, designs: TableDesign[], dropped: string[]) =>
     invoke<{ script: TableScript; sql: string }>("erd_script", { sessionId, schema, designs, dropped }),

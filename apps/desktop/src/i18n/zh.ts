@@ -2347,6 +2347,7 @@ const zh: Record<string, string> = {
   "Auth token": "身份验证令牌",
   // Group I: schema changelog
   "Output": "输出",
+  "Detect renamed columns (check the result)": "检测重命名的列（请检查结果）",
   "Flyway migration…": "Flyway 迁移…",
   "Liquibase changelog…": "Liquibase 变更日志…",
   // Group I: ER diagram full screen

@@ -190,7 +190,7 @@ fn diff(
     old: &[TableDesign],
     new: &[TableDesign],
 ) -> CommandResult<SchemaDiff> {
-    let script = platypus_schema::compare(dialect, schema, schema, new, old)
+    let script = platypus_schema::compare(dialect, schema, schema, new, old, false)
         .map_err(|e| CommandError::new("invalid_design", e))?;
     Ok(SchemaDiff {
         changes: platypus_schema::summary(old, new),

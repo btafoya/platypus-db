@@ -116,6 +116,9 @@ pub fn object_form_sql(
 /// Runs a script from [`table_script`] on the session and commits it (see [`one_off`]). A
 /// production connection refuses it unless `confirmed`: the dialog says so once it showed the
 /// script.
+///
+/// `confirmed` is a guard against a caller that forgets to show the statements first, not an
+/// authentication: the webview is trusted, so it can set the flag itself.
 #[tauri::command]
 pub async fn apply_table_script(
     state: State<'_, AppState>,
@@ -182,6 +185,7 @@ pub async fn lint_schema(
 
 /// What differs between `source_schema` on the source session and `target_schema` on the
 /// target session: tables, views, routines, triggers and sequences, with their definitions.
+/// `detect_renames` (off when missing) turns a column that looks renamed into a rename.
 #[tauri::command]
 pub async fn compare_schema_changes(
     state: State<'_, AppState>,
@@ -189,6 +193,7 @@ pub async fn compare_schema_changes(
     source_schema: String,
     target_session: u64,
     target_schema: String,
+    detect_renames: Option<bool>,
 ) -> CommandResult<platypus_schema::SchemaChanges> {
     let dialect = shared_dialect(
         &state,
@@ -204,6 +209,7 @@ pub async fn compare_schema_changes(
         dialect,
         &source_schema,
         &target_schema,
+        detect_renames.unwrap_or(false),
     )
     .await?)
 }
@@ -218,6 +224,7 @@ pub async fn schema_script(
     target_session: u64,
     target_schema: String,
     selected: Vec<String>,
+    detect_renames: Option<bool>,
 ) -> CommandResult<DesignScript> {
     let dialect = shared_dialect(
         &state,
@@ -234,6 +241,7 @@ pub async fn schema_script(
         &source_schema,
         &target_schema,
         &selected,
+        detect_renames.unwrap_or(false),
     )
     .await?;
     Ok(DesignScript::new(dialect, script))

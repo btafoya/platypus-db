@@ -335,6 +335,7 @@ fn plan_tables(
     schemas: Schemas<'_>,
     source: &[TableDesign],
     target: &[TableDesign],
+    detect_renames: bool,
 ) -> Vec<ObjectChange> {
     let names: BTreeSet<&str> = source
         .iter()
@@ -346,7 +347,14 @@ fn plan_tables(
         let (s, t) = (find(source, name), find(target, name));
         let wanted: Vec<TableDesign> = s.cloned().into_iter().collect();
         let current: Vec<TableDesign> = t.cloned().into_iter().collect();
-        let script = compare(dialect, schemas.target, schemas.source, &wanted, &current);
+        let script = compare(
+            dialect,
+            schemas.target,
+            schemas.source,
+            &wanted,
+            &current,
+            detect_renames,
+        );
         let (statements, mut warnings) = match script {
             Ok(script) => (script.statements, script.warnings),
             Err(e) => (Vec::new(), vec![e]),
@@ -457,7 +465,8 @@ async fn read_sides(
 /// What differs between `source_schema` of `source` and `target_schema` of `target` (two
 /// connections of the same dialect): the tables, then views, sequences, routines and
 /// triggers, each with its definitions and the statements that make the target like the
-/// source for it alone.
+/// source for it alone. With `detect_renames`, a column that looks renamed is renamed, which
+/// keeps its data; without it, it is a dropped column and a new one.
 ///
 /// # Errors
 /// The error of a connection that cannot list or read the schemas.
@@ -467,13 +476,20 @@ pub async fn compare_changes(
     dialect: Dialect,
     source_schema: &str,
     target_schema: &str,
+    detect_renames: bool,
 ) -> Result<SchemaChanges> {
     let schemas = Schemas {
         source: source_schema,
         target: target_schema,
     };
     let sides = read_sides(source, target, dialect, schemas).await?;
-    let mut changes = plan_tables(dialect, schemas, &sides.tables.0, &sides.tables.1);
+    let mut changes = plan_tables(
+        dialect,
+        schemas,
+        &sides.tables.0,
+        &sides.tables.1,
+        detect_renames,
+    );
     table_definitions(source, target, schemas, &mut changes).await;
     changes.extend(
         plan_objects(dialect, schemas, &sides.objects.0, &sides.objects.1)
@@ -647,6 +663,7 @@ pub async fn schema_script(
     source_schema: &str,
     target_schema: &str,
     selected: &[String],
+    detect_renames: bool,
 ) -> Result<Script> {
     let schemas = Schemas {
         source: source_schema,
@@ -666,8 +683,15 @@ pub async fn schema_script(
         .into_iter()
         .filter(|t| picked(&t.name))
         .collect();
-    let tables =
-        compare(dialect, target_schema, source_schema, &wanted, &current).map_err(Error::Other)?;
+    let tables = compare(
+        dialect,
+        target_schema,
+        source_schema,
+        &wanted,
+        &current,
+        detect_renames,
+    )
+    .map_err(Error::Other)?;
     let planned = plan_objects(dialect, schemas, &sides.objects.0, &sides.objects.1);
     let chosen: Vec<&Planned> = planned
         .iter()

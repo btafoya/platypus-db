@@ -12,7 +12,9 @@ use crate::{ColumnDesign, ConstraintDesign, ForeignKeyDesign, Script, TableDesig
 
 /// The script that turns the tables `current` of `schema` into `wanted`, read from
 /// `wanted_schema` (possibly of another database). Tables are matched by name, and their
-/// parts too: a renamed column is a dropped column and a new one. The parts a database
+/// parts too: a renamed column is a dropped column and a new one, unless `detect_renames` is
+/// set (then a column that looks renamed is renamed, which keeps its data; see
+/// [`likely_renames`]). The parts a database
 /// names itself (`SYS_C0012`, `UQ__orders__3213E83F`) are matched by what they are.
 ///
 /// Where tables are altered in place, the foreign keys that change are dropped first and
@@ -24,8 +26,16 @@ pub fn compare(
     wanted_schema: &str,
     wanted: &[TableDesign],
     current: &[TableDesign],
+    detect_renames: bool,
 ) -> Result<Script, String> {
-    script_between(dialect, schema, wanted_schema, wanted, current, true)
+    script_between(
+        dialect,
+        schema,
+        wanted_schema,
+        wanted,
+        current,
+        detect_renames,
+    )
 }
 
 /// [`compare`], with the columns that look renamed (see [`likely_renames`]) turned into
@@ -787,6 +797,17 @@ fn add(out: &mut Script, part: Script) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::compare`] with rename detection on, which most of these tests are about.
+    fn compare(
+        dialect: Dialect,
+        schema: &str,
+        wanted_schema: &str,
+        wanted: &[TableDesign],
+        current: &[TableDesign],
+    ) -> Result<Script, String> {
+        super::compare(dialect, schema, wanted_schema, wanted, current, true)
+    }
     use crate::{ColumnDesign, ForeignKeyDesign};
 
     fn column(name: &str, data_type: &str) -> ColumnDesign {
@@ -1553,6 +1574,28 @@ mod tests {
                 "{dialect:?}: {s:?}"
             );
         }
+    }
+
+    #[test]
+    fn without_the_opt_in_a_renamed_column_is_a_drop_and_an_add() {
+        let old = [qty_table("qty", "integer")];
+        let new = [qty_table("amount", "integer")];
+        let s = super::compare(Dialect::Postgres, "d", "s", &new, &old, false).unwrap();
+        assert!(s.statements.iter().all(|s| !s.contains("RENAME")), "{s:?}");
+        assert!(
+            s.statements.iter().any(|s| s.contains("DROP COLUMN")),
+            "{s:?}"
+        );
+        assert!(
+            s.statements.iter().any(|s| s.contains("ADD COLUMN")),
+            "{s:?}"
+        );
+        assert!(
+            s.warnings
+                .iter()
+                .all(|w| !w.contains("detected as a rename")),
+            "{s:?}"
+        );
     }
 
     #[test]

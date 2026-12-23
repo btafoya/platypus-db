@@ -184,9 +184,15 @@ impl Agent {
                 stop.as_mut(),
             )
             .await?;
-        let script =
-            platypus_schema::compare(dialect, &args.other_schema, &args.schema, &wanted, &current)
-                .map_err(AgentError::Invalid)?;
+        let script = platypus_schema::compare(
+            dialect,
+            &args.other_schema,
+            &args.schema,
+            &wanted,
+            &current,
+            false,
+        )
+        .map_err(AgentError::Invalid)?;
         let changes = platypus_schema::summary(&current, &wanted);
         let sides = Sides {
             source: (&source.name, &args.schema),

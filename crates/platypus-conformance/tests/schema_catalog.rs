@@ -90,7 +90,7 @@ async fn round_trip(conn: &dyn Connection, d: Dialect) -> String {
 async fn round_trip_between(conn: &dyn Connection, d: Dialect, src: &str, dst: &str) -> String {
     let wanted = designs(conn, d, src).await;
     let current = designs(conn, d, dst).await;
-    let script = compare(d, dst, src, &wanted, &current).unwrap();
+    let script = compare(d, dst, src, &wanted, &current, false).unwrap();
     let text = script.text(d);
     assert!(!text.contains(src), "{d:?} names the source:\n{text}");
     for s in text.split(";\n").filter(|s| !s.trim().is_empty()) {
@@ -104,6 +104,7 @@ async fn round_trip_between(conn: &dyn Connection, d: Dialect, src: &str, dst: &
         src,
         &designs(conn, d, src).await,
         &designs(conn, d, dst).await,
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -652,6 +653,7 @@ async fn postgres_compare_detaches_a_partition_the_source_has_not() {
         src,
         &designs(conn, d, src).await,
         &designs(conn, d, dst).await,
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -786,6 +788,7 @@ async fn sqlserver_compare_leaves_out_xml_and_spatial_indexes() {
         src,
         &designs(conn, d, src).await,
         &designs(conn, d, dst).await,
+        false,
     )
     .unwrap();
     platypus_schema::apply(conn, &script)
@@ -838,6 +841,7 @@ async fn sqlite_round_trip(src: &dyn Connection, dst: &dyn Connection) -> String
         "main",
         &designs(src, d, "main").await,
         &designs(dst, d, "main").await,
+        false,
     )
     .unwrap();
     platypus_schema::apply(dst, &script)
@@ -849,6 +853,7 @@ async fn sqlite_round_trip(src: &dyn Connection, dst: &dyn Connection) -> String
         "main",
         &designs(src, d, "main").await,
         &designs(dst, d, "main").await,
+        false,
     )
     .unwrap();
     assert_eq!(again.statements, Vec::<String>::new(), "after {script:?}");
@@ -1165,6 +1170,7 @@ async fn sqlserver_compare_keeps_disabled_constraints_and_temporal_tables() {
         src,
         &designs(conn, d, src).await,
         &designs(conn, d, dst).await,
+        false,
     )
     .unwrap();
     platypus_schema::apply(conn, &script)

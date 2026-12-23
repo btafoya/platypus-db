@@ -1,7 +1,7 @@
 // Unit tests of the saved comparison profiles' helpers (src/schema/compareProfilesModel.ts).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { choicesOf, dataOf, nameProblem, pickerOrder, profilesFor, resolve, schedulable, sideOf, startsFrom, unticked, withoutExcluded } from "../src/schema/compareProfilesModel.ts";
+import { choicesOf, dataOf, nameProblem, pickerOrder, profilesFor, resolve, saved, schedulable, sideOf, startsFrom, unticked, withoutExcluded } from "../src/schema/compareProfilesModel.ts";
 
 const profile = (over = {}) => ({
   id: "p1",
@@ -89,4 +89,10 @@ test("only a comparison of schemas can be scheduled", () => {
   assert.ok(schedulable(profile()));
   assert.ok(!schedulable(profile({ kind: "table_data" })));
   assert.ok(!schedulable(profile({ kind: "schema_data" })));
+});
+
+test("a saved profile keeps the rename detection it was saved with, and an old one has it off", () => {
+  const { id, name, ...parts } = profile({ detect_renames: true });
+  assert.equal(saved(null, " renames ", parts, "new").detect_renames, true);
+  assert.equal(saved(null, "plain", { ...parts, detect_renames: undefined }, "new").detect_renames ?? false, false);
 });

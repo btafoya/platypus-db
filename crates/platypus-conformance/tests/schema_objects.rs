@@ -73,6 +73,8 @@ struct Pair<'a> {
     target: &'a dyn Connection,
     source_schema: &'a str,
     target_schema: &'a str,
+    /// Whether a column that looks renamed is renamed (opt-in, as in the app).
+    detect_renames: bool,
 }
 
 /// Empties the schema `name`, creating it if need be.
@@ -134,6 +136,7 @@ async fn round_trip(p: &Pair<'_>, expected: &[(&str, ObjectChangeKind)]) -> Stri
         p.dialect,
         p.source_schema,
         p.target_schema,
+        p.detect_renames,
     )
     .await
     .unwrap_or_else(|e| panic!("{}: {e}", p.name));
@@ -166,6 +169,7 @@ async fn round_trip(p: &Pair<'_>, expected: &[(&str, ObjectChangeKind)]) -> Stri
         p.source_schema,
         p.target_schema,
         &ids,
+        p.detect_renames,
     )
     .await
     .unwrap_or_else(|e| panic!("{}: {e}", p.name));
@@ -184,6 +188,7 @@ async fn round_trip(p: &Pair<'_>, expected: &[(&str, ObjectChangeKind)]) -> Stri
         p.dialect,
         p.source_schema,
         p.target_schema,
+        p.detect_renames,
     )
     .await
     .unwrap();
@@ -205,6 +210,7 @@ async fn picked_only(p: &Pair<'_>, id: &str, mentions: &str) {
         p.source_schema,
         p.target_schema,
         &[id.to_owned()],
+        p.detect_renames,
     )
     .await
     .unwrap();
@@ -273,6 +279,7 @@ async fn postgres_objects_round_trip() {
         target: conn,
         source_schema: SRC,
         target_schema: DST,
+        detect_renames: false,
     };
     picked_only(&p, "view:old", "DROP VIEW IF EXISTS").await;
     let text = round_trip(
@@ -367,8 +374,11 @@ async fn postgres_view_column_type_change_round_trips() {
         target: conn,
         source_schema: SRC,
         target_schema: DST,
+        detect_renames: false,
     };
-    let found = compare_changes(conn, conn, d, SRC, DST).await.unwrap();
+    let found = compare_changes(conn, conn, d, SRC, DST, false)
+        .await
+        .unwrap();
     for id in ["view:w", "view:v"] {
         let change = found.changes.iter().find(|c| c.id == id).unwrap();
         assert_eq!(change.change, Changed, "{id}");
@@ -399,6 +409,46 @@ async fn postgres_view_column_type_change_round_trips() {
             .await
             .unwrap();
     }
+}
+
+/// Without the opt-in a renamed column is a dropped column and a new one: nothing is detected.
+#[tokio::test]
+async fn sqlite_a_renamed_column_is_a_drop_and_an_add_without_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = sqlite_file(
+        dir.path(),
+        "source.db",
+        &["CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL DEFAULT 0, note TEXT)"],
+    )
+    .await;
+    let target = sqlite_file(
+        dir.path(),
+        "target.db",
+        &[
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL DEFAULT 0, note TEXT)",
+            "INSERT INTO orders VALUES (1, 5, 'a')",
+        ],
+    )
+    .await;
+    let found = compare_changes(&*source, &*target, Dialect::Sqlite, "main", "main", false)
+        .await
+        .unwrap();
+    let orders = found
+        .changes
+        .iter()
+        .find(|c| c.id == "table:orders")
+        .unwrap();
+    let text = orders.statements.join("\n");
+    assert!(!text.contains("RENAME COLUMN"), "{text}");
+    // SQLite rebuilds the table: the old column is not carried over, nothing is renamed.
+    assert!(text.contains("amount"), "{text}");
+    assert!(
+        orders
+            .warnings
+            .iter()
+            .all(|w| !w.contains("detected as a rename")),
+        "{orders:#?}"
+    );
 }
 
 /// A column dropped on one side and added on the other with the same shape and position is
@@ -445,8 +495,11 @@ async fn postgres_a_renamed_column_keeps_its_data() {
         target: conn,
         source_schema: SRC,
         target_schema: DST,
+        detect_renames: true,
     };
-    let found = compare_changes(conn, conn, d, SRC, DST).await.unwrap();
+    let found = compare_changes(conn, conn, d, SRC, DST, true)
+        .await
+        .unwrap();
     let orders = found
         .changes
         .iter()
@@ -508,6 +561,7 @@ async fn sqlite_a_renamed_column_keeps_its_data() {
         target: &*target,
         source_schema: "main",
         target_schema: "main",
+        detect_renames: true,
     };
     let text = round_trip(&p, &[("table:orders", Changed)]).await;
     assert!(text.contains("RENAME COLUMN"), "{text}");
@@ -561,6 +615,7 @@ async fn postgres_replacements_that_need_a_drop_round_trip() {
         target: conn,
         source_schema: SRC,
         target_schema: DST,
+        detect_renames: false,
     };
     let text = round_trip(
         &p,
@@ -648,6 +703,7 @@ async fn mysql_objects_round_trip() {
             target: conn,
             source_schema: SRC,
             target_schema: DST,
+            detect_renames: true,
         };
         picked_only(&p, "view:old", "DROP VIEW IF EXISTS").await;
         round_trip(
@@ -722,6 +778,7 @@ async fn mariadb_sequences_round_trip() {
         target: conn,
         source_schema: SRC,
         target_schema: DST,
+        detect_renames: false,
     };
     round_trip(
         &p,
@@ -784,6 +841,7 @@ async fn sqlserver_objects_round_trip() {
         target: conn,
         source_schema: SRC,
         target_schema: DST,
+        detect_renames: false,
     };
     round_trip(
         &p,
@@ -857,6 +915,7 @@ async fn sqlite_objects_round_trip() {
         target: &*target,
         source_schema: "main",
         target_schema: "main",
+        detect_renames: false,
     };
     picked_only(&p, "view:old", "DROP VIEW IF EXISTS").await;
     let text = round_trip(
@@ -927,6 +986,7 @@ async fn duckdb_objects_round_trip() {
         target: conn,
         source_schema: SRC,
         target_schema: DST,
+        detect_renames: false,
     };
     let text = round_trip(
         &p,

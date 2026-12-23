@@ -89,7 +89,7 @@ async fn run(app: AppHandle, schedule: Schedule, attempt: u32, manual: bool) {
     }
     let _ = app.emit(CHANGED, ());
     let started = Utc::now();
-    let outcome = execute(
+    let outcome = outcome(
         &app.state::<AppState>(),
         (&app.state::<Profiles>(), &app.state::<CompareProfiles>()),
         &schedule,
@@ -97,9 +97,9 @@ async fn run(app: AppHandle, schedule: Schedule, attempt: u32, manual: bool) {
         &app_hooks(app.clone()),
     )
     .await;
-    let (ok, message, file) = match outcome {
-        Ok((message, file)) => (true, message, file),
-        Err(message) => (false, message, None),
+    let (ok, message, file, drift) = match outcome {
+        Ok((message, file)) => (true, message, file, false),
+        Err(failure) => (false, failure.message, None, failure.drift),
     };
     scheduler.finish(
         &schedule,
@@ -111,15 +111,49 @@ async fn run(app: AppHandle, schedule: Schedule, attempt: u32, manual: bool) {
             file,
             attempt,
             manual,
+            drift,
         },
     );
     let _ = app.emit(CHANGED, ());
 }
 
+/// Why a run failed. A `drift` is a comparison that found differences: the run fails so that
+/// the list of tasks shows it, but trying again would find the same, so it is not retried.
+#[derive(Debug, PartialEq, Eq)]
+struct Failure {
+    message: String,
+    drift: bool,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            drift: false,
+        }
+    }
+}
+
+/// [`execute`], or the comparison of a profile, which can fail by finding differences.
+async fn outcome(
+    state: &AppState,
+    (profiles, compares): (&Profiles, &CompareProfiles),
+    schedule: &Schedule,
+    started: chrono::DateTime<Utc>,
+    hooks: &StatementHooks,
+) -> Result<(String, Option<PathBuf>), Failure> {
+    if let Task::Compare { compare_id } = &schedule.task {
+        return run_compare(state, compares, *compare_id)
+            .await
+            .map(|m| (m, None));
+    }
+    Ok(execute(state, (profiles, compares), schedule, started, hooks).await?)
+}
+
 /// What the task did, and the file it wrote; or why it failed.
 async fn execute(
     state: &AppState,
-    (profiles, compares): (&Profiles, &CompareProfiles),
+    (profiles, _): (&Profiles, &CompareProfiles),
     schedule: &Schedule,
     started: chrono::DateTime<Utc>,
     hooks: &StatementHooks,
@@ -127,11 +161,6 @@ async fn execute(
     // A profile opens the connections it names, and checks each.
     if let Task::Profile { profile_id } = &schedule.task {
         return run_profile(state, profiles, schedule, *profile_id, started).await;
-    }
-    if let Task::Compare { compare_id } = &schedule.task {
-        return run_compare(state, compares, *compare_id)
-            .await
-            .map(|m| (m, None));
     }
     let saved = unattended(state, schedule.connection_id, schedule.database.clone())
         .await
@@ -254,17 +283,19 @@ async fn run_snapshot(
 
 /// Compares the schemas of the comparison profile `compare_id`, without the differences its
 /// user unticked. Nothing to change is a good run; a difference fails it, with what differs
-/// as the message, so that the list of tasks (and its retries) say so as for any failed run.
+/// as the message, so that the list of tasks says so as for any failed run; that failure is
+/// a [`Failure::drift`], which is not retried, while a connection that is down or a schema that
+/// cannot be read is an ordinary one, which is.
 async fn run_compare(
     state: &AppState,
     compares: &CompareProfiles,
     compare_id: Uuid,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let profile = compares
         .get(compare_id)
-        .ok_or("the comparison profile is gone")?;
+        .ok_or_else(|| "the comparison profile is gone".to_owned())?;
     if profile.kind != CompareKind::Schema {
-        return Err(format!("{} does not compare schemas", profile.name));
+        return Err(format!("{} does not compare schemas", profile.name).into());
     }
     let open = |side: &crate::compare_profiles::Side| {
         let (id, database) = (side.connection_id, side.database.clone());
@@ -280,7 +311,11 @@ async fn run_compare(
     let (target, target_driver, target_label) = open(&profile.target).await?;
     let dialect = platypus_sql::Dialect::from(source_driver);
     if dialect != platypus_sql::Dialect::from(target_driver) {
-        return Err("Schemas can be compared only between databases of the same kind.".to_owned());
+        return Err(
+            "Schemas can be compared only between databases of the same kind."
+                .to_owned()
+                .into(),
+        );
     }
     let found = platypus_schema::compare_changes(
         source.as_ref(),
@@ -288,6 +323,7 @@ async fn run_compare(
         dialect,
         &profile.source.schema,
         &profile.target.schema,
+        profile.detect_renames,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -301,7 +337,10 @@ async fn run_compare(
         profile.target.schema, profile.source.schema
     );
     match differences(&kept) {
-        Some(summary) => Err(format!("{at}: {summary}")),
+        Some(summary) => Err(Failure {
+            message: format!("{at}: {summary}"),
+            drift: true,
+        }),
         None => Ok(format!("{at}: no differences")),
     }
 }
@@ -1146,6 +1185,7 @@ mod tests {
                     target: side(ids[1]),
                     output: None,
                     excluded: Vec::new(),
+                    detect_renames: false,
                     data: None,
                 },
                 |_| true,
@@ -1160,9 +1200,13 @@ mod tests {
         compares.follow(&mut s, profile.id).unwrap();
         assert_eq!(s.problem(), None);
         let profiles = Profiles::open(None);
-        let run = || execute(&state, (&profiles, &compares), &s, Utc::now(), &no_hooks);
+        let run = || outcome(&state, (&profiles, &compares), &s, Utc::now(), &no_hooks);
         let error = run().await.unwrap_err();
-        assert!(error.contains("1 differences: 0 new, 1 changed"), "{error}");
+        assert!(
+            error.message.contains("1 differences: 0 new, 1 changed"),
+            "{error:?}"
+        );
+        assert!(error.drift, "a difference is drift, which is not retried");
         // Unticked in the profile: the run keeps them out.
         let mut skipped = profile.clone();
         skipped.excluded = vec!["table:t".to_owned()];
@@ -1171,6 +1215,7 @@ mod tests {
         assert!(ok.ends_with("no differences"), "{ok}");
         // A profile deleted since: the run says so.
         compares.delete(profile.id).unwrap();
-        assert!(run().await.unwrap_err().contains("gone"));
+        let gone = run().await.unwrap_err();
+        assert!(gone.message.contains("gone") && !gone.drift, "{gone:?}");
     }
 }

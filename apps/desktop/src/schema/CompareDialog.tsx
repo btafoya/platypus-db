@@ -28,6 +28,7 @@ export function CompareDialog({ connection, database, schema, onClose }: Props) 
   const [error, setError] = useState<string | null>(null);
   const [same, setSame] = useState(false);
   const [output, setOutput] = useState<Output>("editor");
+  const [detectRenames, setDetectRenames] = useState(false);
   const profiles = useCompareProfiles();
   const [active, setActive] = useState<CompareProfile | null>(null);
   /** The schema a picked profile wants on a target whose schemas are still to load, and whether to run. */
@@ -88,6 +89,7 @@ export function CompareDialog({ connection, database, schema, onClose }: Props) 
     const sides = resolve(profile, workbench().connections());
     if ("missing" in sides) return;
     setOutput(profile.output ?? "editor");
+    setDetectRenames(profile.detect_renames ?? false);
     setSame(false);
     if (sides.target.id === target.id) return takeProfileSchema(schemas, { schema: profile.target.schema, run });
     wanted.current = { schema: profile.target.schema, run };
@@ -106,7 +108,7 @@ export function CompareDialog({ connection, database, schema, onClose }: Props) 
       const source = await workbench().sideSession(connection, database);
       const to = await workbench().sideSession(target, targetDatabase);
       if (source === null || to === null) return;
-      const found = await api.compareSchemaChanges(source, schema, to, targetSchema);
+      const found = await api.compareSchemaChanges(source, schema, to, targetSchema, detectRenames);
       // Cancelled while it worked: the dialog is gone, the result is not wanted.
       if (cancelled.current) return;
       // A difference the comparison leaves to the user (its warnings) still is one.
@@ -133,6 +135,7 @@ export function CompareDialog({ connection, database, schema, onClose }: Props) 
             result={result.found}
             output={output}
             onOutput={setOutput}
+            detectRenames={detectRenames}
             onBack={() => setResult(null)}
             onClose={close}
             onAgain={() => {
@@ -205,6 +208,10 @@ export function CompareDialog({ connection, database, schema, onClose }: Props) 
             <option value="flyway">{t("Flyway migration…")}</option>
             <option value="liquibase">{t("Liquibase changelog…")}</option>
           </select>
+        </label>
+        <label className="check">
+          <input type="checkbox" data-field="detect-renames" checked={detectRenames} disabled={busy} onChange={(e) => setDetectRenames(e.target.checked)} />
+          {t("Detect renamed columns (check the result)")}
         </label>
         {same && <div className="notice small">{t("The schemas have the same objects: there is nothing to change.")}</div>}
         {error && <div className="notice error small">{error}</div>}
